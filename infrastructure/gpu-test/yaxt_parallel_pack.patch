@@ -1,0 +1,138 @@
+Pack and unpack messages in parallel on the GPU.
+
+YAXT's pack and unpack kernels put "acc parallel loop" on the loop over
+repetitions of a datatype. For an exchange built from offsets there is one
+repetition, so that loop has one iteration. The loop over the points inside it
+has no directive, and unless the compiler parallelises it by itself it runs on
+a single GPU thread. collapse(2) shares out both loops.
+
+Against YAXT 0.12.2.2. Not submitted to YAXT.
+
+--- a/src/xt_ddt.c
++++ b/src/xt_ddt.c
+@@ -228,5 +228,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -243,5 +243,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -258,5 +258,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -274,5 +274,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst_, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst_, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -294,5 +294,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst_, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst_, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -313,5 +313,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -329,5 +329,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst_, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst_, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -349,5 +349,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst_, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst_, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -368,5 +368,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -459,5 +459,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -475,5 +475,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -493,5 +493,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -511,5 +511,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -530,5 +530,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -550,5 +550,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -568,5 +568,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -587,5 +587,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)
+@@ -609,5 +609,5 @@
+ #endif
+ XtPragmaACC(
+-  parallel loop independent deviceptr(src, dst, displs)
++  parallel loop collapse(2) independent deviceptr(src, dst, displs)
+   if (memtype != XT_MEMTYPE_HOST))
+   for (size_t j = 0; j < repeat_count; ++j)

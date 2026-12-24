@@ -19,6 +19,7 @@
 #   RANKS        ranks for the halo test        (default: 2)
 #   YAXT_SRC     unpacked YAXT source           (default: downloaded)
 #   YAXT_DIR     an installed YAXT to use instead of building one
+#   YAXT_PATCH   set to 0 to build YAXT as shipped, with its slow GPU packing
 #   JOBS         parallel build jobs            (default: 8)
 #   CHECK_ON_CPU set to 1 to try the script with GNU compilers and no GPU
 ##############################################################################
@@ -34,6 +35,7 @@ MPIRUN=${MPIRUN:-mpirun}
 RANKS=${RANKS:-2}
 JOBS=${JOBS:-8}
 CHECK_ON_CPU=${CHECK_ON_CPU:-0}
+YAXT_PATCH=${YAXT_PATCH:-1}
 
 YAXT_VERSION=0.12.2.2
 YAXT_URL=https://github.com/pism/yaxt-mirror/archive/v$YAXT_VERSION.tar.gz
@@ -62,9 +64,11 @@ fi
 ##############################################################################
 build_yaxt() {
   if [ -n "${YAXT_DIR:-}" ]; then return; fi
-  YAXT_DIR=$WORK/yaxt
-  if [ -e "$YAXT_DIR/done" ]; then return; fi
-  echo "Building YAXT in $WORK/yaxt-build"
+  local kind=yaxt
+  [ "$YAXT_PATCH" = 1 ] || kind=yaxt-as-shipped
+  YAXT_DIR=$WORK/$kind
+  if [ -e "$YAXT_DIR/done-2" ]; then return; fi
+  echo "Building YAXT in $WORK/$kind-build"
   need autoreconf "Load autoconf, automake and libtool."
   if [ -z "${YAXT_SRC:-}" ]; then
     YAXT_SRC=$WORK/yaxt-mirror-$YAXT_VERSION
@@ -77,8 +81,16 @@ build_yaxt() {
       tar -xzf "$WORK/yaxt.tar.gz" -C "$WORK"
     fi
   fi
-  [ -e "$YAXT_SRC/configure" ] ||
-    (cd "$YAXT_SRC" && logged "$WORK/yaxt-autoreconf.log" autoreconf -i)
+  # Work on a copy, so that the source given is not changed.
+  local src=$WORK/$kind-src
+  rm -rf "$YAXT_DIR" "$src"; cp -r "$YAXT_SRC" "$src"
+  if [ "$YAXT_PATCH" = 1 ]; then
+    need patch "Install it, or set YAXT_PATCH=0."
+    logged "$WORK/$kind-patch.log" \
+      patch --batch --forward -d "$src" -p1 -i "$HERE/yaxt_parallel_pack.patch"
+  fi
+  [ -e "$src/configure" ] ||
+    (cd "$src" && logged "$WORK/$kind-autoreconf.log" autoreconf -i)
 
   local cppflags=${CPPFLAGS:-}
   if [ "$CHECK_ON_CPU" != 1 ]; then
@@ -89,23 +101,27 @@ build_yaxt() {
                   -path '*include/cuda.h' -print -quit 2> /dev/null || true)
     [ -n "$cuda_h" ] || die "cannot find cuda.h. Set CUDA_HOME."
     cppflags="$cppflags -I$(dirname "$cuda_h")"
+    # nvfortran 26.9 cannot compile code that uses the module "yaxt" when that
+    # module re-exports an abstract interface (see nvfortran_reexport.f90).
+    # This makes YAXT write those interfaces out in full.
+    export acx_cv_fc_abstract_interface=no
   fi
 
-  rm -rf "$WORK/yaxt-build"; mkdir -p "$WORK/yaxt-build"
+  rm -rf "$WORK/$kind-build"; mkdir -p "$WORK/$kind-build"
   # LFRic numbers points with 64-bit integers, hence --with-idxtype=long.
-  (cd "$WORK/yaxt-build" &&
-     logged "$WORK/yaxt-configure.log" "$YAXT_SRC/configure" \
+  (cd "$WORK/$kind-build" &&
+     logged "$WORK/$kind-configure.log" "$src/configure" \
        --prefix="$YAXT_DIR" --with-idxtype=long \
        --disable-shared --enable-static --without-regard-for-quality \
        CC="$MPICC" FC="$MPIFC" CPPFLAGS="$cppflags" \
        CFLAGS="-O2 ${ACC[*]}" FCFLAGS="-O2 ${ACC[*]}" LDFLAGS="${ACC[*]}" &&
-     logged "$WORK/yaxt-make.log" make -j "$JOBS" &&
-     logged "$WORK/yaxt-install.log" make install)
+     logged "$WORK/$kind-make.log" make -j "$JOBS" &&
+     logged "$WORK/$kind-install.log" make install)
   if [ "$CHECK_ON_CPU" != 1 ]; then
-    grep -q "define HAVE_CUDA 1" "$WORK/yaxt-build/include/config.h" ||
-      die "YAXT was built without CUDA support. See $WORK/yaxt-configure.log"
+    grep -q "define HAVE_CUDA 1" "$WORK/$kind-build/include/config.h" ||
+      die "YAXT was built without CUDA support. See $WORK/$kind-configure.log"
   fi
-  touch "$YAXT_DIR/done"
+  touch "$YAXT_DIR/done-2"
 }
 
 ##############################################################################
@@ -188,5 +204,5 @@ case "${1:-}" in
   halo)  halo_test ;;
   model) model_test ;;
   all)   halo_test; model_test ;;
-  *)     sed -n '8,24p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  *)     sed -n '8,25p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

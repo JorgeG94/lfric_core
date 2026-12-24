@@ -25,10 +25,21 @@ memory.
 It needs:
 
 - a node with two GPUs, and one rank per GPU
-- NVHPC (24.11 or later is suggested; no version has been tested yet)
+- NVHPC (tested with 26.9)
 - a GPU-aware MPI, with wrappers for `nvfortran` and `nvc`
-- autoconf, automake and libtool, to build YAXT 0.12.2.2, which is downloaded
+- autoconf, automake, libtool and patch, to build YAXT 0.12.2.2, which is downloaded
   (set `YAXT_SRC` if the node has no internet access)
+
+Two changes are made to how YAXT is built:
+
+- nvfortran 26.9 cannot compile programs that use YAXT's module in its default
+  form, so YAXT is configured with `acx_cv_fc_abstract_interface=no`.
+  `nvfortran_reexport.f90` is a small reproducer.
+- `yaxt_parallel_pack.patch` makes YAXT share the packing of a message between
+  GPU threads. `YAXT_PATCH=0` builds YAXT without it, for comparison.
+
+The CPU path copies the whole field to the CPU and back, not only the points
+that are exchanged, so its time grows with the field and not with the halo.
 
 `halo_gpu_test.F90` does not use the LFRic library, so this test needs neither
 PSyclone nor NetCDF.
