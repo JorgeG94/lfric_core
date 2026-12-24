@@ -34,11 +34,14 @@ module local_mesh_collection_mod
 
     procedure, public  :: get_mesh_by_name
     procedure, public  :: get_mesh_by_id
-    generic,   public  :: get_local_mesh => get_mesh_by_id, &
-                                            get_mesh_by_name
     procedure, public  :: check_for
 
     procedure, public  :: clear
+    ! The generic comes after every specific binding: nvfortran 26.9 fills
+    ! the bindings that follow it from global_mesh_collection_type, whose
+    ! bindings have the same names, so clear() called get_mesh_by_id.
+    generic,   public  :: get_local_mesh => get_mesh_by_id, &
+                                            get_mesh_by_name
     final              :: local_mesh_collection_destructor
   end type local_mesh_collection_type
 
