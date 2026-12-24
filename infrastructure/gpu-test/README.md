@@ -135,6 +135,17 @@ are compared with a CPU run on the same number of ranks, if there is one.
 For a fair comparison, include in `CPU_RANKS` a number of ranks that fills the
 node's CPUs. It must be 1, 2, 3 or a multiple of 6.
 
+Milliseconds per step at 6b7e2fe, with 70 levels, V100s, nvfortran 26.9 and one
+rank per CPU core. All GPU runs agree with the CPU to 2.3e-14. The work arrays
+of kernels have been stored in another order since (see "Work arrays of
+kernels").
+
+| mesh | CPU, 1 rank | CPU, 18 ranks | `dc`, 1 GPU | `dc`, 2 GPUs | `dc_managed`, 1 GPU |
+|---|---|---|---|---|---|
+| C24 | 1.73 | 0.24 | 0.54 | 0.51 | 3.67 |
+| C96 | 38.4 | 7.28 | 3.35 | 1.46 | 40.3 |
+| C192 | 278 | 29.6 | 13.3 | 6.99 | 155 |
+
 With 70 levels on one GPU, LFRic's arrays need about 1.5 GB of GPU memory for
 C96, 6 GB for C192 and 24 GB for C384 (55,296, 221,184 and 884,736 columns). One
 rank needs about twice that much memory on the CPU.
@@ -261,6 +272,15 @@ Each column gets its own part of memory that
 `infrastructure/source/utilities/kernel_work_mod.F90` allocates once. Loops
 that would need too much memory work on one batch of columns after another. The
 limit is 512 MB for each rank; set `LFRIC_GPU_WORK_MB` to change it.
+
+Within that memory, the values of all columns at one level are next to each
+other. GPU threads that work on neighbouring columns can then fetch them
+together. Before, each column had its part in one piece, and `simple_diffusion`
+took 3.3 ms per step on C96 and 13.3 ms on C192 (one V100, 70 levels), against
+2.7 and 9.5 ms with a kernel that needs no array. The new order has not been
+timed yet. An array that a kernel passes on to another routine still has each
+column in one piece; the build log says "keeps its levels together". To compare,
+build with `LFRIC_GPU_WORK_LAYOUT=levels`, which does this for all arrays.
 
 The build log lists the arrays that were moved ("Moved out of") and those that
 were not ("Work array", with the reason).

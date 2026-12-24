@@ -13,7 +13,10 @@
 !> - call work_count for each array, with the number of elements for one cell;
 !> - call work_batch_size, which says how many cells to work on at a time and
 !>   makes sure there is enough memory for them;
-!> - call work_array for each array, in the same order.
+!> - call work_array for each array, in the same order. Its two extents are the
+!>   elements for one cell and the cells of a batch. On a GPU it is best to
+!>   have the cells first, because threads which work on neighbouring cells use
+!>   neighbouring memory.
 !>
 !> The memory is kept for the next loop. It grows when a loop needs more, up to
 !> a limit in MB that the environment variable LFRIC_GPU_WORK_MB can change.
@@ -126,13 +129,14 @@ contains
 
   !> Takes some of the memory.
   !> @return The first unit of it
-  function take(elements, batch, element_size) result(first)
+  function take(extent1, extent2, element_size) result(first)
     implicit none
-    integer(i_def), intent(in) :: elements, batch
+    integer(i_def), intent(in) :: extent1, extent2
     integer(int64), intent(in) :: element_size
     integer(int64) :: first, units
     first = next
-    units = (int(elements, int64) * int(batch, int64) * element_size + &
+    units = (int(max(extent1, 0_i_def), int64) * &
+             int(max(extent2, 0_i_def), int64) * element_size + &
              7_int64) / 8_int64
     next = first + ((units + alignment - 1_int64) / alignment) * alignment
     if (first + units - 1_int64 > size(memory, kind=int64)) then
@@ -173,45 +177,45 @@ contains
     call count_bytes(elements, storage_size(.true._l_def, int64) / 8_int64)
   end subroutine count_logical
 
-  subroutine array_real32(array, elements, batch)
+  subroutine array_real32(array, extent1, extent2)
     implicit none
     real(real32), pointer, contiguous, intent(inout) :: array(:, :)
-    integer(i_def), intent(in) :: elements, batch
+    integer(i_def), intent(in) :: extent1, extent2
     integer(int64) :: first
-    first = take(max(elements, 0_i_def), batch, 4_int64)
+    first = take(extent1, extent2, 4_int64)
     call c_f_pointer(c_loc(memory(first)), array, &
-                     [max(elements, 0_i_def), batch])
+                     [max(extent1, 0_i_def), max(extent2, 0_i_def)])
   end subroutine array_real32
 
-  subroutine array_real64(array, elements, batch)
+  subroutine array_real64(array, extent1, extent2)
     implicit none
     real(real64), pointer, contiguous, intent(inout) :: array(:, :)
-    integer(i_def), intent(in) :: elements, batch
+    integer(i_def), intent(in) :: extent1, extent2
     integer(int64) :: first
-    first = take(max(elements, 0_i_def), batch, 8_int64)
+    first = take(extent1, extent2, 8_int64)
     call c_f_pointer(c_loc(memory(first)), array, &
-                     [max(elements, 0_i_def), batch])
+                     [max(extent1, 0_i_def), max(extent2, 0_i_def)])
   end subroutine array_real64
 
-  subroutine array_int32(array, elements, batch)
+  subroutine array_int32(array, extent1, extent2)
     implicit none
     integer(int32), pointer, contiguous, intent(inout) :: array(:, :)
-    integer(i_def), intent(in) :: elements, batch
+    integer(i_def), intent(in) :: extent1, extent2
     integer(int64) :: first
-    first = take(max(elements, 0_i_def), batch, 4_int64)
+    first = take(extent1, extent2, 4_int64)
     call c_f_pointer(c_loc(memory(first)), array, &
-                     [max(elements, 0_i_def), batch])
+                     [max(extent1, 0_i_def), max(extent2, 0_i_def)])
   end subroutine array_int32
 
-  subroutine array_logical(array, elements, batch)
+  subroutine array_logical(array, extent1, extent2)
     implicit none
     logical(l_def), pointer, contiguous, intent(inout) :: array(:, :)
-    integer(i_def), intent(in) :: elements, batch
+    integer(i_def), intent(in) :: extent1, extent2
     integer(int64) :: first
-    first = take(max(elements, 0_i_def), batch, &
+    first = take(extent1, extent2, &
                  storage_size(.true._l_def, int64) / 8_int64)
     call c_f_pointer(c_loc(memory(first)), array, &
-                     [max(elements, 0_i_def), batch])
+                     [max(extent1, 0_i_def), max(extent2, 0_i_def)])
   end subroutine array_logical
 
 end module kernel_work_mod

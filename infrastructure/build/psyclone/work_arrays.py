@@ -24,9 +24,19 @@ small, a long loop is cut into batches of columns:
     do work_first = loop0_start, loop0_stop, work_batch
       do concurrent (cell = work_first:min(work_first + work_batch - 1, &
                                            loop0_stop))
-        call some_kernel_code_work(..., idx2_work(:,cell - work_first + 1))
+        call some_kernel_code_work(..., work_batch, &
+                                   cell - work_first + 1, idx2_work)
       end do
     end do
+
+The kernel then uses idx2(work_cell,k) where it had idx2(k), so the values of
+all columns at one level are next to each other. GPU threads that run in step
+work on neighbouring columns, and can fetch their values together. This does
+not work for an array that the kernel passes on to another routine, because
+that routine expects a column in one piece. Such an array keeps its levels
+together, and the kernel gets idx2_work(:,cell - work_first + 1). Setting
+LFRIC_GPU_WORK_LAYOUT=levels when building does this for all arrays, to compare
+the two.
 
 A routine that a kernel calls may have such arrays too. They are first moved
 from there to the kernel, and then out of the loop with the kernel's own.
@@ -43,6 +53,7 @@ from psyclone.psyir.nodes import (
     Assignment,
     BinaryOperation,
     Call,
+    CodeBlock,
     Container,
     IntrinsicCall,
     Literal,
@@ -150,15 +161,17 @@ class WorkArrayNode(RegionDirective):
         before = [
             Call.create(_procedure(table, "work_count"),
                         [Reference(symbol), size.copy()])
-            for symbol, size in work]
+            for symbol, size, _ in work]
         before.append(Assignment.create(
             Reference(batch),
             Call.create(_procedure(table, "work_batch_size", integer()),
                         [self._number_of_cells(loop)])))
-        before += [
-            Call.create(_procedure(table, "work_array"),
-                        [Reference(symbol), size.copy(), Reference(batch)])
-            for symbol, size in work]
+        for symbol, size, is_by_cell in work:
+            extents = [size.copy(), Reference(batch)]
+            if is_by_cell:
+                extents.reverse()
+            before.append(Call.create(_procedure(table, "work_array"),
+                                      [Reference(symbol), *extents]))
 
         # One batch after another, and the cells of a batch in parallel.
         start, stop = loop.start_expr.copy(), loop.stop_expr.copy()
@@ -186,8 +199,9 @@ class WorkArrayNode(RegionDirective):
         :param table: the symbol table of the invoke.
 
         :returns: the memory that the kernel needs: a pointer for each array, \
-                  and the number of elements for one cell.
-        :rtype: list[tuple[DataSymbol, Node]]
+                  the number of elements for one cell, and whether the cells \
+                  come before the elements.
+        :rtype: list[tuple[DataSymbol, Node, bool]]
 
         """
         try:
@@ -214,7 +228,8 @@ class WorkArrayNode(RegionDirective):
                       f"{err}")
         if not sizes:
             return []
-        version = _kernel_version(kernel, list(sizes))
+        by_cell = _arrays_by_cell(kernel, list(sizes))
+        version = _kernel_version(kernel, list(sizes), by_cell)
 
         work = []
         slot = BinaryOperation.create(
@@ -225,11 +240,18 @@ class WorkArrayNode(RegionDirective):
                     table, "work_first",
                     LFRicTypes("LFRicIntegerScalarDataType")()))),
             _one())
+        if by_cell:
+            call.addchild(Reference(_shared_symbol(
+                table, "work_batch",
+                LFRicTypes("LFRicIntegerScalarDataType")())))
+            call.addchild(slot.copy())
         for name, size in sizes.items():
             symbol = _work_pointer(
                 kernel.symbol_table.lookup(name), table)
-            work.append((symbol, size))
-            call.addchild(ArrayReference.create(symbol, [":", slot.copy()]))
+            work.append((symbol, size, name in by_cell))
+            call.addchild(
+                Reference(symbol) if name in by_cell else
+                ArrayReference.create(symbol, [":", slot.copy()]))
         call.routine.symbol = version
         print(f"Moved out of '{kernel.name}': {', '.join(sizes)}")
         return work
@@ -428,7 +450,13 @@ def _take_from_callees(routine):
                       f"{err}")
         if not sizes:
             continue
-        version = _kernel_version(callee, list(sizes))
+        by_cell = _arrays_by_cell(callee, list(sizes))
+        version = _kernel_version(callee, list(sizes), by_cell)
+        if by_cell:
+            # The kernel's array is for one cell. This changes when it is
+            # moved on, see _store_by_cell.
+            call.addchild(_one())
+            call.addchild(_one())
         for name, size in sizes.items():
             key = (callee.name, name, size.debug_string())
             if key not in shared:
@@ -436,7 +464,9 @@ def _take_from_callees(routine):
                 shared[key] = routine.symbol_table.new_symbol(
                     name, symbol_type=DataSymbol,
                     datatype=ArrayType(
-                        _local_type(element, routine), [size.copy()]))
+                        _local_type(element, routine),
+                        [_one(), size.copy()] if name in by_cell
+                        else [size.copy()]))
             call.addchild(Reference(shared[key]))
         call.routine.symbol = version
 
@@ -671,8 +701,10 @@ def _number_of_elements(symbol, convert):
                 raise _Unsuitable("its lower limit differs between cells")
             extent = BinaryOperation.create(
                 _ADD, BinaryOperation.create(_SUB, upper, lower), _one())
-        size = extent if size is None else \
-            BinaryOperation.create(_MUL, size, extent)
+        if size is None or (isinstance(size, Literal) and size.value == "1"):
+            size = extent
+        else:
+            size = BinaryOperation.create(_MUL, size, extent)
     return size
 
 
@@ -855,10 +887,188 @@ def _work_pointer(symbol, table):
     return pointer
 
 
-def _kernel_version(kernel, names):
+# The arguments of a kernel with arrays in which the cells come first: the number
+# of cells in the arrays, and the one to work on.
+_CELL_ARGUMENTS = ["work_cells", "work_cell"]
+
+
+def _arrays_by_cell(kernel, names):
+    """
+    :param kernel: a kernel in the PSy-layer module.
+    :param names: the work arrays that it is to get as arguments.
+
+    :returns: those of which the values of all cells at one level can be next \
+              to each other. This does not depend on the call.
+    :rtype: list[str]
+
+    """
+    if os.getenv("LFRIC_GPU_WORK_LAYOUT", "cells") == "levels" or \
+            any(name in kernel.symbol_table for name in _CELL_ARGUMENTS):
+        return []
+    found = []
+    for name in names:
+        reason = _needs_one_piece(kernel.symbol_table.lookup(name), kernel)
+        if reason:
+            print(f"Work array '{name}' of '{kernel.name}' keeps its levels "
+                  f"together: {reason}")
+        else:
+            found.append(name)
+    # The arrays that go to one call of a routine are for the same cells.
+    calls = [_arrays_with_cells(call) for call in kernel.walk(Call)]
+    while True:
+        lost = [symbol.name for symbols in calls for symbol in symbols
+                if symbol.name in found and
+                not all(other.name in found for other in symbols)]
+        if not lost:
+            return found
+        found = [name for name in found if name not in lost]
+
+
+def _arrays_with_cells(call):
+    """
+    :param call: a call in a kernel.
+
+    :returns: the arguments with a dimension for cells, if the call is to a \
+              version of a routine that _store_by_cell has changed.
+    :rtype: list[:py:class:`DataSymbol`]
+
+    """
+    if isinstance(call, IntrinsicCall):
+        return []
+    container = call.ancestor(Container)
+    callee = container.find_routine_psyir(
+        call.routine.name, allow_private=True) if container else None
+    if not callee:
+        return []
+    dummies = callee.symbol_table.argument_list
+    cells = [dummy for dummy in dummies if dummy.name == _CELL_ARGUMENTS[0]]
+    if not cells:
+        return []
+    return [actual.symbol for dummy, actual in zip(dummies, call.arguments)
+            if isinstance(dummy.datatype, ArrayType) and
+            any(ref.symbol is cells[0] for ref in
+                _limits(dummy.datatype.shape[0])[1].walk(Reference))]
+
+
+def _needs_one_piece(symbol, kernel):
+    """
+    :param symbol: a work array.
+    :param kernel: the kernel that declares it.
+
+    :returns: why its elements have to be next to each other, or an empty text.
+    :rtype: str
+
+    """
+    for block in kernel.walk(CodeBlock):
+        if symbol.name.lower() in [
+                name.lower() for name in block.get_symbol_names()]:
+            return "it is used in code that PSyclone does not understand"
+    for ref in kernel.walk(Reference):
+        if ref.symbol is not symbol:
+            continue
+        call = ref.parent
+        # pylint: disable=unidiomatic-typecheck
+        if isinstance(call, IntrinsicCall):
+            if call.is_inquiry and "dim" not in call.argument_names:
+                return f"'{call.debug_string()}' has no dimension"
+        elif isinstance(call, Call):
+            if any(symbol is other for other in _arrays_with_cells(call)):
+                continue
+            if type(ref) is Reference or ref.walk(Range) or \
+                    not _takes_scalar(call, ref):
+                return f"it is passed to '{call.routine.name}'"
+    return ""
+
+
+def _takes_scalar(call, argument):
+    """
+    :param call: a call to a routine.
+    :param argument: one of its arguments, an element of an array.
+
+    :returns: whether the routine is known to use nothing but that element.
+    :rtype: bool
+
+    """
+    try:
+        callees = call.get_callees()
+    except (NotImplementedError, SymbolError):
+        return False
+    # The routine itself is the first child of a call.
+    index = argument.position - 1
+    return all(isinstance(callee.symbol_table.argument_list[index].datatype,
+                          ScalarType) for callee in callees)
+
+
+def _cell_position(call):
+    """
+    :param call: a call for which _arrays_with_cells finds arrays.
+
+    :returns: the position of the first of its _CELL_ARGUMENTS.
+    :rtype: int
+
+    """
+    callee = call.ancestor(Container).find_routine_psyir(
+        call.routine.name, allow_private=True)
+    return [dummy.name for dummy in callee.symbol_table.argument_list
+            ].index(_CELL_ARGUMENTS[0])
+
+
+def _store_by_cell(symbol, routine, cells, cell):
+    """
+    Gives a work array another dimension, for the cells of a batch.
+
+    :param symbol: the array, an argument of the routine.
+    :param routine: the version of a kernel.
+    :param cells: the number of cells.
+    :param cell: the cell that the routine works on.
+
+    """
+    old = symbol.datatype
+    calls = [call for call in routine.walk(Call)
+             if any(symbol is other for other in _arrays_with_cells(call))]
+    if calls:
+        # It has the dimension already, but for one cell.
+        symbol.datatype = ArrayType(
+            old.elemental_type,
+            [Reference(cells)] + [(bounds.lower.copy(), bounds.upper.copy())
+                                  for bounds in old.shape[1:]])
+        for call in calls:
+            position = _cell_position(call)
+            call.arguments[position].replace_with(Reference(cells))
+            call.arguments[position + 1].replace_with(Reference(cell))
+        return
+    dimensions = len(old.shape)
+    symbol.datatype = ArrayType(
+        old.elemental_type,
+        [Reference(cells)] + [
+            (bounds.lower.copy(), bounds.upper.copy())
+            for bounds in old.shape])
+    # From the inside out, because an index may use the array as well.
+    for ref in reversed(routine.walk(Reference)):
+        if ref.symbol is not symbol:
+            continue
+        parent = ref.parent
+        if isinstance(parent, IntrinsicCall) and parent.is_inquiry:
+            position = parent.argument_names.index("dim")
+            dimension = parent.arguments[position]
+            dimension.replace_with(
+                Literal(str(int(dimension.value) + 1), dimension.datatype)
+                if isinstance(dimension, Literal) else
+                BinaryOperation.create(_ADD, dimension.copy(), _one()))
+            if isinstance(ref, ArrayReference):
+                ref.replace_with(Reference(symbol))
+        elif isinstance(ref, ArrayReference):
+            ref.addchild(Reference(cell), 0)
+        else:
+            ref.replace_with(ArrayReference.create(
+                symbol, [Reference(cell)] + [":"] * dimensions))
+
+
+def _kernel_version(kernel, names, by_cell=()):
     """
     :param kernel: a kernel in the PSy-layer module.
     :param names: the work arrays that it should get as arguments.
+    :param by_cell: those of them that hold all cells, for _store_by_cell.
 
     :returns: the version of the kernel that does, which is created the first \
               time it is asked for.
@@ -868,21 +1078,40 @@ def _kernel_version(kernel, names):
     module = kernel.ancestor(Container)
     root = f"{kernel.name}_work"
     number = len(kernel.symbol_table.argument_list)
+    arguments = (_CELL_ARGUMENTS if by_cell else []) + names
     for routine in module.walk(Routine):
-        if (routine.name.startswith(root) and names ==
+        if (routine.name.startswith(root) and arguments ==
                 [arg.name for arg in
                  routine.symbol_table.argument_list[number:]]):
             return routine.symbol
 
     version = kernel.copy()
     version.name = module.symbol_table.next_available_name(root)
-    for name in names:
-        symbol = version.symbol_table.lookup(name)
-        symbol.interface = ArgumentInterface(
-            ArgumentInterface.Access.READWRITE)
-        version.symbol_table.append_argument(symbol)
     module.addchild(version)
     version.symbol.is_pure = kernel.symbol.is_pure
+    table = version.symbol_table
+    # Arguments for the cells, which the arrays are declared with.
+    if by_cell:
+        integer = _local_type(_one().datatype, version)
+        for name in _CELL_ARGUMENTS:
+            table.append_argument(table.new_symbol(
+                name, symbol_type=DataSymbol, datatype=integer,
+                interface=ArgumentInterface(ArgumentInterface.Access.READ)))
+        cells, cell = table.argument_list[-2:]
+    for name in names:
+        symbol = table.lookup(name)
+        symbol.interface = ArgumentInterface(
+            ArgumentInterface.Access.READWRITE)
+        table.append_argument(symbol)
+    for name in by_cell:
+        symbol = table.lookup(name)
+        _store_by_cell(symbol, version, cells, cell)
+        # Declare it last, after the number of cells. PSyclone has no other
+        # way to change the order.
+        # pylint: disable=protected-access
+        key = next(key for key, value in table._symbols.items()
+                   if value is symbol)
+        table._symbols[key] = table._symbols.pop(key)
     return version.symbol
 
 
