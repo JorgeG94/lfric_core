@@ -54,6 +54,11 @@ FFLAGS_FASTD_RUNTIME      = $(FFLAGS_RUNTIME)
 
 # Option for checking code meets Fortran standard - currently 2008
 FFLAGS_FORTRAN_STANDARD   = -std=f2008
+# Reductions in "do concurrent" loops are Fortran 2023. GFortran runs these
+# loops in order on the CPU, which is useful for checking the generated code.
+ifneq ($(filter dc dc_uniform, $(LFRIC_OFFLOAD_DIRECTIVES)),)
+  FFLAGS_FORTRAN_STANDARD = -std=f2023
+endif
 
 LDFLAGS_COMPILER =
 

@@ -41,7 +41,8 @@ FFLAGS_FORTRAN_STANDARD   =
 
 LDFLAGS_COMPILER = -g
 
-# Flags for OpenMP threading / OpenMP offloading / OpenACC Offloading
+# Flags for OpenMP threading / OpenMP offloading / OpenACC Offloading /
+# "do concurrent" offloading
 # The LFRIC_OFFLOAD_DIRECTIVES env_variable is also queried in the PSyclone
 # script to generate matching directives
 ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "omp")
@@ -56,6 +57,14 @@ else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "omp_uniform")
 else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "acc_uniform")
     FFLAGS_OPENMP  = -acc=gpu -gpu=mem:unified,math_uniform -mp=multicore
     LDFLAGS_OPENMP = -acc=gpu -gpu=mem:unified,math_uniform -mp=multicore -cuda
+else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc")
+    # -acc is needed as well as -stdpar, to build the kernels that are called
+    # from "do concurrent" loops and are marked "acc routine".
+    FFLAGS_OPENMP  = -stdpar=gpu -acc=gpu -gpu=mem:managed -mp=multicore
+    LDFLAGS_OPENMP = -stdpar=gpu -acc=gpu -gpu=mem:managed -mp=multicore -cuda
+else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc_uniform")
+    FFLAGS_OPENMP  = -stdpar=gpu -acc=gpu -gpu=mem:unified,math_uniform -mp=multicore
+    LDFLAGS_OPENMP = -stdpar=gpu -acc=gpu -gpu=mem:unified,math_uniform -mp=multicore -cuda
 else
     FFLAGS_OPENMP  = -mp
     LDFLAGS_OPENMP = -mp

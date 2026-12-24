@@ -1,0 +1,272 @@
+# -----------------------------------------------------------------------------
+# BSD 3-Clause License
+#
+# Copyright (c) 2018-2026, Science and Technology Facilities Council.
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# * Redistributions of source code must retain the above copyright notice, this
+#   list of conditions and the following disclaimer.
+#
+# * Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+# * Neither the name of the copyright holder nor the names of its
+#   contributors may be used to endorse or promote products derived from
+#   this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+# COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
+# -----------------------------------------------------------------------------
+# Based on examples/lfric/scripts/gpu_offloading.py from PSyclone 3.3.1
+# (https://github.com/stfc/PSyclone), by A. R. Porter, R. W. Ford and S. Siso,
+# STFC Daresbury Lab, and L. Mosimann, NVIDIA.
+# Changed for LFRic: added the "do concurrent" option, support for PSyclone 3.4
+# and the fallback to CPU threads when a loop, not only a kernel, is refused.
+# -----------------------------------------------------------------------------
+"""
+PSyclone optimisation script that runs LFRic loops on a GPU.
+
+The environment variable LFRIC_OFFLOAD_DIRECTIVES, which nvfortran.mk also
+reads, selects how the loops are written:
+
+    dc,  dc_uniform     Fortran "do concurrent"
+    acc, acc_uniform    OpenACC directives
+    omp, omp_uniform    OpenMP target directives
+
+A loop that cannot run on the GPU is run by OpenMP threads on the CPU.
+
+An application uses it from its optimisation/<name>/psykal/global.py:
+
+    from gpu_offload import trans
+
+"""
+import os
+import sys
+
+from psyclone.domain.lfric import LFRicConstants
+from psyclone.domain.lfric.lfric_builtins import LFRicBuiltIn
+from psyclone.domain.lfric.transformations import (
+    LFRicRedundantComputationTrans)
+from psyclone.psyir.nodes import Call, Directive, IntrinsicCall, Loop, Routine
+from psyclone.psyir.transformations import (
+    ACCKernelsTrans, ACCLoopTrans, InlineTrans, Matmul2CodeTrans,
+    OMPDeclareTargetTrans, OMPParallelTrans, OMPTargetTrans,
+    TransformationError)
+from psyclone.transformations import (
+    ACCParallelTrans, ACCRoutineTrans, LFRicColourTrans, LFRicOMPLoopTrans,
+    OMPLoopTrans)
+try:
+    from psyclone.psyir.transformations import (
+        CopyRoutineToLocalContainerTrans as KernelModuleInlineTrans)
+except ImportError:
+    # PSyclone < 3.4
+    from psyclone.domain.common.transformations import KernelModuleInlineTrans
+
+from do_concurrent import DoConcurrentTrans, MarkKernelPureTrans
+
+OFFLOAD_DIRECTIVES = os.getenv("LFRIC_OFFLOAD_DIRECTIVES", "none")
+
+# Read by PSyclone: modules whose contents it needs to know.
+RESOLVE_IMPORTS = ["constants_mod"]
+
+
+# -----------------------------------------------------------------------------
+class _OpenACC:
+    """ Writes loops with OpenACC directives. """
+    def __init__(self):
+        self._loop = ACCLoopTrans()
+        self._region = ACCParallelTrans(default_present=False)
+        self._kernels = ACCKernelsTrans()
+        self._routine = ACCRoutineTrans()
+
+    def prepare_kernel(self, kern):
+        """ Makes a kernel callable on the GPU. """
+        self._routine.apply(kern)
+
+    def cell_loop(self, loop):
+        """ Offloads a loop over cells. """
+        self._loop.apply(loop, options={"independent": True})
+        self._region.apply(loop.ancestor(Directive))
+
+    def dof_loop(self, loop):
+        """ Offloads a loop over dofs, which may contain a reduction. """
+        self._kernels.apply(loop)
+
+
+# -----------------------------------------------------------------------------
+class _OpenMP:
+    """ Writes loops with OpenMP target directives. """
+    def __init__(self):
+        self._loop = OMPLoopTrans(omp_directive="teamsdistributeparalleldo",
+                                  omp_schedule="none")
+        self._region = OMPTargetTrans()
+        self._routine = OMPDeclareTargetTrans()
+        self._inline = InlineTrans()
+
+    def prepare_kernel(self, kern):
+        """ Inlines a kernel, or else makes it callable on the GPU. """
+        try:
+            self._inline.apply(kern)
+        except TransformationError:
+            self._routine.apply(kern)
+
+    def cell_loop(self, loop):
+        """ Offloads a loop over cells. """
+        self._loop.apply(loop, options={"independent": True})
+        self._region.apply(loop.ancestor(Directive))
+
+    # A loop with a reduction is refused, and so stays on the CPU.
+    dof_loop = cell_loop
+
+
+# -----------------------------------------------------------------------------
+class _DoConcurrent:
+    """
+    Writes loops as "do concurrent", including those with a reduction.
+
+    Kernels also get "!$acc routine seq", a comment to other compilers, so
+    that nvfortran builds them for the GPU.
+    """
+    def __init__(self):
+        self._loop = DoConcurrentTrans()
+        self._routine = ACCRoutineTrans()
+        self._pure = MarkKernelPureTrans()
+
+    def prepare_kernel(self, kern):
+        """ Makes a kernel pure and callable on the GPU. """
+        self._pure.validate(kern)
+        self._routine.apply(kern)
+        self._pure.apply(kern)
+
+    def cell_loop(self, loop):
+        """ Offloads a loop over cells. """
+        self._loop.apply(loop)
+
+    dof_loop = cell_loop
+
+
+_BACKENDS = {"acc": _OpenACC, "omp": _OpenMP, "dc": _DoConcurrent}
+
+
+# -----------------------------------------------------------------------------
+def _replace_matmuls(kern):
+    """
+    Replaces MATMUL with loops, because nvfortran does not provide every
+    version of it on the GPU.
+
+    :param kern: the kernel to change.
+
+    """
+    matrans = Matmul2CodeTrans()
+    for routine in kern.get_callees():
+        for call in routine.walk(Call):
+            if (isinstance(call, IntrinsicCall) and
+                    call.intrinsic == IntrinsicCall.Intrinsic.MATMUL):
+                matrans.apply(call)
+
+
+def _colour_and_set_halos(subroutine):
+    """
+    Colours loops over cells that share dofs, and makes setval_c fill the
+    first halo level.
+
+    :param subroutine: the invoke to change.
+
+    """
+    rtrans = LFRicRedundantComputationTrans()
+    ctrans = LFRicColourTrans()
+    const = LFRicConstants()
+    for loop in subroutine.loops():
+        if (loop.iteration_space == "dof" and len(loop.kernels()) == 1 and
+                loop.kernels()[0].name == "setval_c"):
+            rtrans.apply(loop, options={"depth": 1})
+    for loop in subroutine.loops():
+        if (loop.iteration_space.endswith("cell_column") and
+                loop.field_space.orig_name not in
+                const.VALID_DISCONTINUOUS_NAMES):
+            ctrans.apply(loop)
+
+
+def _prepare_kernels(subroutine, backend):
+    """
+    :param subroutine: the invoke whose kernels should run on the GPU.
+    :param backend: how to write the loops.
+
+    :returns: the names of the kernels that have to stay on the CPU.
+    :rtype: set[str]
+
+    """
+    mod_inline_trans = KernelModuleInlineTrans()
+    on_cpu = set()
+    for loop in subroutine.loops():
+        for kern in loop.kernels():
+            if isinstance(kern, LFRicBuiltIn):
+                continue
+            # Inlining replaces the kernel, so take its name first.
+            name = kern.name.lower()
+            try:
+                mod_inline_trans.apply(kern)
+                _replace_matmuls(kern)
+                backend.prepare_kernel(kern)
+                print(f"GPU kernel: {name}")
+            except TransformationError as err:
+                on_cpu.add(name)
+                print(f"CPU kernel: {name} because: {err.value}")
+    return on_cpu
+
+
+def trans(psyir):
+    """
+    Puts every loop it can on the GPU and the rest on CPU threads.
+
+    :param psyir: the PSyIR of the PSy-layer.
+    :type psyir: :py:class:`psyclone.psyir.nodes.FileContainer`
+
+    """
+    name = OFFLOAD_DIRECTIVES.removesuffix("_uniform")
+    if name not in _BACKENDS:
+        print(f"LFRIC_OFFLOAD_DIRECTIVES must be one of {list(_BACKENDS)}, "
+              f"with or without '_uniform', but is '{OFFLOAD_DIRECTIVES}'.")
+        sys.exit(-1)
+    backend = _BACKENDS[name]()
+    cpu_region_trans = OMPParallelTrans()
+    cpu_loop_trans = LFRicOMPLoopTrans()
+
+    for subroutine in psyir.walk(Routine):
+        print(f"Invoke '{subroutine.name}'")
+        _colour_and_set_halos(subroutine)
+        on_cpu = _prepare_kernels(subroutine, backend)
+
+        for loop in subroutine.walk(Loop):
+            if loop.loop_type in ("colours", "null"):
+                continue
+            kernels = [kern.name.lower() for kern in loop.kernels()]
+            if not on_cpu.intersection(kernels):
+                try:
+                    if loop.loop_type == "dof":
+                        backend.dof_loop(loop)
+                    else:
+                        backend.cell_loop(loop)
+                    print(f"GPU loop: {kernels}")
+                    continue
+                except TransformationError as err:
+                    print(f"CPU loop: {kernels} because: {err.value}")
+            if loop.ancestor(Directive):
+                # Already part of a parallel loop.
+                continue
+            cpu_region_trans.apply(loop)
+            cpu_loop_trans.apply(loop, options={"reprod": True})
