@@ -31,6 +31,7 @@ contains
       type(field_type), intent(in) :: field
       type(field_proxy_type)       :: field_proxy
       field_proxy = field%get_proxy()
+      call field_proxy%update_host()
       val = field_proxy%data(1)
     end subroutine invoke_getvalue
 
@@ -100,10 +101,13 @@ contains
     loop_stop = field_proxy%vspace%get_last_dof_halo(depth)
 
     ! Call kernels and communication routines
+    ! This loop runs on the CPU
+    call field_proxy%update_host()
     do df = loop_start, loop_stop, 1
       field_data(df) = value
     end do
 
+    call field_proxy%update_device()
     ! Set halos dirty/clean for fields modified in the above loop(s)
     call field_proxy%set_dirty()
     call field_proxy%set_clean(depth)
@@ -143,6 +147,9 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call X_proxy%update_host()
+      call Y_proxy%update_host()
       !$omp parallel default(shared), private(df)
       !$omp do schedule(static)
       DO df=loop0_start,loop0_stop
@@ -150,6 +157,7 @@ contains
       END DO
       !$omp end do
       !$omp end parallel
+      call X_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop(s)
       !
@@ -272,6 +280,11 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call dummy_fine_proxy%update_host()
+      call dummy_coarse_proxy%update_host()
+      call weights_high_low_proxy%update_host()
+      call weights_low_high_proxy%update_host()
       DO cell = loop0_start, loop0_stop, 1
         CALL weights_scalar_inter_element_order_code(nlayers_dummy_fine, cell_map_dummy_coarse(:,:,cell), &
 &ncpc_dummy_fine_dummy_coarse_x, ncpc_dummy_fine_dummy_coarse_y, ncell_dummy_fine, dummy_fine_data, dummy_coarse_data, &
@@ -279,6 +292,8 @@ contains
 &ndf_adspc2_dummy_coarse, undf_adspc2_dummy_coarse, map_adspc2_dummy_coarse(:,cell), basis_adspc2_dummy_coarse_qr, &
 &undf_adspc3_weights_high_low, map_adspc3_weights_high_low(:,cell), np_xy_qr, np_z_qr, weights_xy_qr, weights_z_qr)
       END DO
+      call weights_high_low_proxy%update_device()
+      call weights_low_high_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop
       !
@@ -374,6 +389,10 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call fine_field_proxy%update_host()
+      call coarse_field_proxy%update_host()
+      call weights_high_to_low_proxy%update_host()
       DO cell = loop0_start, loop0_stop, 1
         CALL map_scalar_fe_to_fv_code(nlayers_fine_field, cell_map_coarse_field(:,:,cell), &
 &ncpc_fine_field_coarse_field_x, ncpc_fine_field_coarse_field_y, ncell_fine_field, &
@@ -382,6 +401,7 @@ contains
 &undf_adspc2_coarse_field, map_adspc2_coarse_field(:,cell), undf_adspc3_weights_high_to_low, &
 &map_adspc3_weights_high_to_low(:,cell))
       END DO
+      call fine_field_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop
       !
@@ -472,6 +492,10 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call coarse_field_proxy%update_host()
+      call fine_field_proxy%update_host()
+      call weights_low_to_high_proxy%update_host()
       DO cell = loop0_start, loop0_stop, 1
         CALL map_scalar_fv_to_fe_code(nlayers_coarse_field, cell_map_coarse_field(:,:,cell), &
 &ncpc_fine_field_coarse_field_x, ncpc_fine_field_coarse_field_y, ncell_fine_field, &
@@ -480,6 +504,7 @@ contains
 &undf_adspc2_fine_field, map_adspc2_fine_field, undf_adspc3_weights_low_to_high, &
 &map_adspc3_weights_low_to_high(:,cell))
       END DO
+      call coarse_field_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop
       !
@@ -599,6 +624,11 @@ contains
     !
     ! Call kernels and communication routines
     !
+    ! This loop runs on the CPU
+    call dummy_fine_proxy%update_host()
+    call dummy_coarse_proxy%update_host()
+    call weights_high_low_proxy%update_host()
+    call weights_low_high_proxy%update_host()
     DO cell = loop0_start, loop0_stop, 1
       CALL weights_w2_inter_element_order_code(nlayers_dummy_fine, cell_map_dummy_coarse(:,:,cell), &
 &ncpc_dummy_fine_dummy_coarse_x, ncpc_dummy_fine_dummy_coarse_y, ncell_dummy_fine, dummy_fine_data, &
@@ -607,6 +637,8 @@ contains
 &map_adspc2_dummy_coarse(:,cell), basis_adspc2_dummy_coarse_qr, undf_adspc3_weights_high_low, &
 &map_adspc3_weights_high_low(:,cell), np_xy_qr, np_z_qr, weights_xy_qr, weights_z_qr)
     END DO
+    call weights_high_low_proxy%update_device()
+    call weights_low_high_proxy%update_device()
     !
     ! Set halos dirty/clean for fields modified in the above loop
     !
@@ -716,6 +748,12 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call target_field_proxy%update_host()
+      call source_field_proxy%update_host()
+      call weights_proxy%update_host()
+      call face_selector_ew_proxy%update_host()
+      call face_selector_ns_proxy%update_host()
       DO cell = loop0_start, loop0_stop, 1
         CALL map_w2_fv_to_fe_code(nlayers_target_field, cell_map_target_field(:,:,cell), ncpc_source_field_target_field_x, &
 &ncpc_source_field_target_field_y, ncell_source_field, target_field_data, source_field_data, weights_data, face_selector_ew_data, &
@@ -723,6 +761,7 @@ contains
 &ndf_adspc2_source_field, undf_adspc2_source_field, map_adspc2_source_field, undf_adspc3_weights, map_adspc3_weights(:,cell), &
 &undf_adspc4_face_selector_ew, map_adspc4_face_selector_ew(:,cell))
       END DO
+      call target_field_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop
       !
@@ -827,6 +866,12 @@ contains
       !
       ! Call kernels and communication routines
       !
+      ! This loop runs on the CPU
+      call target_field_proxy%update_host()
+      call source_field_proxy%update_host()
+      call weights_proxy%update_host()
+      call face_selector_ew_proxy%update_host()
+      call face_selector_ns_proxy%update_host()
       DO cell = loop0_start, loop0_stop, 1
         CALL map_w2_fe_to_fv_code(nlayers_target_field, cell_map_source_field(:,:,cell), ncpc_target_field_source_field_x, &
 &ncpc_target_field_source_field_y, ncell_target_field, target_field_data, source_field_data, weights_data, face_selector_ew_data, &
@@ -834,6 +879,7 @@ contains
 &undf_adspc2_source_field, map_adspc2_source_field(:,cell), undf_adspc3_weights, map_adspc3_weights(:,cell), &
 &undf_adspc4_face_selector_ew, map_adspc4_face_selector_ew(:,cell))
       END DO
+      call target_field_proxy%update_device()
       !
       ! Set halos dirty/clean for fields modified in the above loop
       !

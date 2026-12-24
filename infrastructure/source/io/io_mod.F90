@@ -57,9 +57,12 @@ subroutine nodal_write_field(nodal_coordinates, level, nodal_output, &
   do i = 1, 3
     x_p(i) = nodal_coordinates(i)%get_proxy()
     n_p(i) = nodal_output(i)%get_proxy()
+    call x_p(i)%update_host()
+    call n_p(i)%update_host()
   end do
 
   l_p = level%get_proxy()
+  call l_p%update_host()
   undf = n_p(1)%vspace%get_last_dof_owned()
 
   open(output_unit, file = trim(fname), status = "replace")

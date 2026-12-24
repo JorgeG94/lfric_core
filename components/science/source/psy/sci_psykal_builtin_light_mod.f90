@@ -8,6 +8,7 @@ module sci_psykal_builtin_light_mod
   use, intrinsic :: iso_fortran_env, only : real32, real64, int32
   use constants_mod, only : i_def, i_long, r_def
   use field_mod,     only : field_type, field_proxy_type
+  use device_data_mod, only : device_array, device_is_mapped, device_min_max
 
   implicit none
 
@@ -68,6 +69,10 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    if (device_is_mapped(device_array(field_proxy%data))) then
+      call device_min_max(field_proxy%data(loop0_start:loop0_stop), &
+                          l_field_min_norm(1), l_field_max_norm(1))
+    else
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -79,6 +84,7 @@ contains
     end do
     !$omp end do
     !$omp end parallel
+    end if
     !
     ! Find minimum in the partial results sequentially
     !
@@ -149,6 +155,10 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    if (device_is_mapped(device_array(field_proxy%data))) then
+      call device_min_max(field_proxy%data(loop0_start:loop0_stop), &
+                          l_field_min_norm(1), l_field_max_norm(1))
+    else
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -160,6 +170,7 @@ contains
     end do
     !$omp end do
     !$omp end parallel
+    end if
     !
     ! Find minimum in the partial results sequentially
     !
@@ -230,6 +241,8 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    ! This loop runs on the CPU
+    call field_proxy%update_host()
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -308,6 +321,10 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    if (device_is_mapped(device_array(field_proxy%data))) then
+      call device_min_max(field_proxy%data(loop0_start:loop0_stop), &
+                          l_field_min_norm(1), l_field_max_norm(1))
+    else
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -319,6 +336,7 @@ contains
     end do
     !$omp end do
     !$omp end parallel
+    end if
     !
     ! Find minimum in the partial results sequentially
     !
@@ -381,6 +399,10 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    if (device_is_mapped(device_array(field_proxy%data))) then
+      call device_min_max(field_proxy%data(loop0_start:loop0_stop), &
+                          l_field_min_norm(1), l_field_max_norm(1))
+    else
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -392,6 +414,7 @@ contains
     end do
     !$omp end do
     !$omp end parallel
+    end if
     !
     ! Find minimum in the partial results sequentially
     !
@@ -453,6 +476,8 @@ contains
     l_field_min_norm(:) = maxv
     l_field_max_norm(:) = minv
     !
+    ! This loop runs on the CPU
+    call field_proxy%update_host()
     !$omp parallel default(shared), private(df,th_idx)
     th_idx = omp_get_thread_num()+1
     !$omp do schedule(static)
@@ -526,6 +551,9 @@ contains
      !
      ! Call kernels and communication routines
      !
+     ! This loop runs on the CPU
+     call fdest_64_proxy%update_host()
+     call fsrce_32_proxy%update_host()
      !$omp parallel default(shared), private(df)
      !$omp do schedule(static)
      DO df=loop0_start,loop0_stop
@@ -533,6 +561,7 @@ contains
      END DO
      !$omp end do
      !$omp end parallel
+     call fdest_64_proxy%update_device()
      !
      ! Set halos dirty/clean for fields modified in the above loop
      !
@@ -592,6 +621,9 @@ contains
      !
      ! Call kernels and communication routines
      !
+     ! This loop runs on the CPU
+     call fdest_32_proxy%update_host()
+     call fsrce_64_proxy%update_host()
      !$omp parallel default(shared), private(df)
      !$omp do schedule(static)
      DO df=loop0_start,loop0_stop
@@ -599,6 +631,7 @@ contains
      END DO
      !$omp end do
      !$omp end parallel
+     call fdest_32_proxy%update_device()
      !
      ! Set halos dirty/clean for fields modified in the above loop
      !
@@ -656,6 +689,9 @@ contains
      !
      ! Call kernels and communication routines
      !
+     ! This loop runs on the CPU
+     call fdest_32_proxy%update_host()
+     call fsrce_32_proxy%update_host()
      !$omp parallel default(shared), private(df)
      !$omp do schedule(static)
      DO df=loop0_start,loop0_stop
@@ -663,6 +699,7 @@ contains
      END DO
      !$omp end do
      !$omp end parallel
+     call fdest_32_proxy%update_device()
      !
      ! Set halos dirty/clean for fields modified in the above loop
      !
@@ -720,6 +757,9 @@ contains
      !
      ! Call kernels and communication routines
      !
+     ! This loop runs on the CPU
+     call fdest_64_proxy%update_host()
+     call fsrce_64_proxy%update_host()
      !$omp parallel default(shared), private(df)
      !$omp do schedule(static)
      DO df=loop0_start,loop0_stop
@@ -727,6 +767,7 @@ contains
      END DO
      !$omp end do
      !$omp end parallel
+     call fdest_64_proxy%update_device()
      !
      ! Set halos dirty/clean for fields modified in the above loop
      !
@@ -777,6 +818,9 @@ contains
      !
      ! Call kernels and communication routines
      !
+     ! This loop runs on the CPU
+     call field_out_proxy%update_host()
+     call field_in_proxy%update_host()
      !$omp parallel default(shared), private(df)
      !$omp do schedule(static)
      do df=loop0_start,loop0_stop
@@ -784,6 +828,7 @@ contains
      end do
      !$omp end do
      !$omp end parallel
+     call field_out_proxy%update_device()
      !
      ! Set halos dirty for fields modified in the above loop
      !

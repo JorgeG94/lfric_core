@@ -13,6 +13,8 @@ module columnwise_operator_mod
   use constants_mod,            only : r_solver, i_def
   use function_space_mod,       only : function_space_type
   use mesh_mod,                 only : mesh_type
+  use device_data_mod,          only : device_array, device_create, &
+                                       device_release, host_to_device
   use log_mod,                  only : log_event, LOG_LEVEL_ERROR
   use operator_parent_mod,      only : operator_parent_type, &
                                        operator_parent_proxy_type
@@ -193,6 +195,7 @@ contains
     ! Allocate memory
     call self%allocate_memory()
     self%columnwise_matrix(:,:,:) = 0.0_r_solver
+    call host_to_device(device_array(self%columnwise_matrix))
     ! Build DoF-maps
     call self%build_dofmaps()
   end subroutine columnwise_operator_initialiser
@@ -242,6 +245,7 @@ contains
    ! Allocate memory
     call self%allocate_memory()
     self%columnwise_matrix(:,:,:) = 0.0_r_solver
+    call host_to_device(device_array(self%columnwise_matrix))
    ! Build DoF-maps
     call self%build_dofmaps()
   end subroutine columnwise_operator_initialiser_custom
@@ -411,6 +415,7 @@ contains
     allocate(self%columnwise_matrix(self%bandwidth, &
                                     self%nrow,      &
                                     self%ncell_2d))
+    call device_create(device_array(self%columnwise_matrix))
     ! Allocate memory for dofmaps
     allocate(self%column_dofmap_to(self%ndof_cell_to,nlayers))
     allocate(self%column_dofmap_from(self%ndof_cell_from,nlayers))
@@ -591,26 +596,33 @@ contains
     call self%destroy_operator_parent()
     ! Columnwise banded matrix
     if(allocated(self%columnwise_matrix)) then
+       call device_release(device_array(self%columnwise_matrix))
        deallocate(self%columnwise_matrix)
     end if
     ! DoF-maps
     if (allocated(self%column_dofmap_to)) then
+       call device_release(device_array(self%column_dofmap_to))
        deallocate(self%column_dofmap_to)
     end if
     if (allocated(self%column_dofmap_from)) then
+       call device_release(device_array(self%column_dofmap_from))
        deallocate(self%column_dofmap_from)
     end if
     if (allocated(self%column_banded_dofmap_to)) then
+       call device_release(device_array(self%column_banded_dofmap_to))
        deallocate(self%column_banded_dofmap_to)
     end if
     if (allocated(self%column_banded_dofmap_from)) then
+       call device_release(device_array(self%column_banded_dofmap_from))
        deallocate(self%column_banded_dofmap_from)
     end if
     ! indirection-maps
     if (allocated(self%indirection_dofmap_to)) then
+       call device_release(device_array(self%indirection_dofmap_to))
        deallocate(self%indirection_dofmap_to)
     end if
     if (allocated(self%indirection_dofmap_from)) then
+       call device_release(device_array(self%indirection_dofmap_from))
        deallocate(self%indirection_dofmap_from)
     end if
   end subroutine columnwise_operator_destructor

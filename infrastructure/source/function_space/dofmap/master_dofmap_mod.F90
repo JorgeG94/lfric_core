@@ -8,6 +8,7 @@
 module master_dofmap_mod
 
 use constants_mod, only : i_def
+use device_data_mod, only : device_array, device_release
 
 implicit none
 
@@ -95,7 +96,11 @@ subroutine clear(self)
 
   class (master_dofmap_type) :: self
 
-  if (allocated(self%dofmap))  deallocate( self%dofmap )
+  if (allocated(self%dofmap)) then
+    ! This is the part that get_whole_master_dofmap returns
+    call device_release(device_array(self%dofmap(:,1:)))
+    deallocate( self%dofmap )
+  end if
 
   return
 end subroutine clear

@@ -16,6 +16,7 @@ module mesh_mod
 
   use constants_mod,         only : i_def, r_def, l_def, str_def, &
                                     pi, imdi
+  use device_data_mod,       only : device_array, device_release
   use domain_mod,            only : domain_type
   use extrusion_mod,         only : extrusion_type
   use lfric_mpi_mod,         only : global_mpi
@@ -2761,7 +2762,10 @@ contains
     if (allocated(self%eta))               deallocate( self%eta )
     if (allocated(self%dz))                deallocate( self%dz )
     if (allocated(self%ncells_per_colour)) deallocate( self%ncells_per_colour )
-    if (allocated(self%cells_in_colour))   deallocate( self%cells_in_colour )
+    if (allocated(self%cells_in_colour)) then
+      call device_release(device_array(self%cells_in_colour))
+      deallocate( self%cells_in_colour )
+    end if
     if (allocated(self%mesh_maps))         deallocate( self%mesh_maps )
 
     if (allocated(self%ncells_per_colour_subset))   &
@@ -2772,14 +2776,18 @@ contains
                                   deallocate( self%last_halo_cell_per_colour )
     if (allocated(self%last_edge_cell_per_colour))  &
                                   deallocate( self%last_edge_cell_per_colour )
-    if (allocated(self%face_id_in_adjacent_cell))   &
-                                  deallocate( self%face_id_in_adjacent_cell )
+    if (allocated(self%face_id_in_adjacent_cell)) then
+      call device_release(device_array(self%face_id_in_adjacent_cell))
+      deallocate( self%face_id_in_adjacent_cell )
+    end if
 
     if (allocated(self%ntiles_per_colour)) deallocate(self%ntiles_per_colour)
     if (allocated(self%ncells_per_coloured_tile))          &
                               deallocate(self%ncells_per_coloured_tile)
-    if (allocated(self%cells_in_coloured_tile))            &
-                              deallocate(self%cells_in_coloured_tile)
+    if (allocated(self%cells_in_coloured_tile)) then
+      call device_release(device_array(self%cells_in_coloured_tile))
+      deallocate(self%cells_in_coloured_tile)
+    end if
     if (allocated(self%last_inner_tile_per_colour))   &
                               deallocate(self%last_inner_tile_per_colour)
     if (allocated(self%last_edge_tile_per_colour))   &

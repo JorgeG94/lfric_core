@@ -18,6 +18,9 @@ module operator_{{kind}}_mod
                                        default_halo_depth
   use function_space_mod,       only : function_space_type
   use mesh_mod,                 only : mesh_type
+  use device_data_mod,          only : device_array, device_create, &
+                                       device_release, device_to_host, &
+                                       host_to_device
   use log_mod,                  only : log_event, LOG_LEVEL_ERROR
   use operator_parent_mod,      only : operator_parent_type, &
                                        operator_parent_proxy_type
@@ -100,7 +103,7 @@ contains
     self%ncell_3d = mesh%get_last_halo_cell(default_halo_depth) * fs_from%get_nlayers()
     nullify(mesh)
     ! allocate the array in memory
-    if(allocated(self%local_stencil))deallocate(self%local_stencil)
+    call self%operator_final()
 
     ! If run-time checking for NaNs is on then initialise data with NaN
     call ieee_get_halting_mode(IEEE_INVALID, halt_mode)
@@ -114,9 +117,12 @@ contains
                source=signalling_value)
 
       call ieee_set_halting_mode(IEEE_INVALID, .true.)
+      call device_create(device_array(self%local_stencil))
+      call host_to_device(device_array(self%local_stencil))
     else
       ! Normal operator allocation
       allocate(self%local_stencil(self%ncell_3d, fs_to%get_ndf(), fs_from%get_ndf() ) )
+      call device_create(device_array(self%local_stencil))
     end if
 
   end subroutine operator_{{kind}}_initialiser
@@ -149,20 +155,23 @@ contains
     fs_from => self%get_fs_from()
 
     call other%initialise( fs_to, fs_from )
+    call device_to_host(device_array(self%local_stencil))
     other%local_stencil(:,:,:) = self%local_stencil(:,:,:)
+    call host_to_device(device_array(other%local_stencil))
   end function operator_{{kind}}_type_deep_copy
 
   !>@brief Destroys the operator type
-  pure subroutine operator_final(self)
+  subroutine operator_final(self)
     implicit none
     class(operator_{{kind}}_type), intent(inout) :: self
     if(allocated(self%local_stencil)) then
+       call device_release(device_array(self%local_stencil))
        deallocate(self%local_stencil)
     end if
   end subroutine operator_final
 
   !>@brief Finalizer for the object type
-  elemental subroutine operator_{{kind}}_destructor(self)
+  impure elemental subroutine operator_{{kind}}_destructor(self)
     implicit none
     type(operator_{{kind}}_type), intent(inout) :: self
     call self%destroy_operator_parent()

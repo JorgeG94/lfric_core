@@ -15,6 +15,7 @@
 module function_space_mod
 
   use constants_mod,        only : i_def, i_halo_index, l_def, r_def
+  use device_data_mod,      only : device_array, device_release
   use mesh_mod,             only : mesh_type
   use master_dofmap_mod,    only : master_dofmap_type
   use stencil_dofmap_helper_functions_mod, &
@@ -1582,8 +1583,10 @@ contains
     if (allocated(self%basis_z))          deallocate(self%basis_z)
     if (allocated(self%last_dof_halo))    deallocate(self%last_dof_halo)
     if (allocated(self%fractional_levels))deallocate(self%fractional_levels)
-    if (allocated(self%dof_on_vert_boundary))   &
-                                          deallocate(self%dof_on_vert_boundary)
+    if (allocated(self%dof_on_vert_boundary)) then
+      call device_release(device_array(self%dof_on_vert_boundary))
+      deallocate(self%dof_on_vert_boundary)
+    end if
     if (allocated(self%dof_cell_owner))   deallocate(self%dof_cell_owner)
     if (allocated(self%dof_column_height))      &
                                           deallocate(self%dof_column_height)

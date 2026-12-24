@@ -27,6 +27,7 @@
 module stencil_2D_dofmap_mod
 
 use constants_mod,                       only: i_def, l_def
+use device_data_mod,                     only: device_array, device_release
 use master_dofmap_mod,                   only: master_dofmap_type
 use linked_list_data_mod,                only: linked_list_data_type
 
@@ -240,7 +241,14 @@ subroutine clear(self)
 
   class (stencil_2D_dofmap_type), intent(inout) :: self
 
-  if (allocated(self%dofmap)) deallocate( self%dofmap)
+  if (allocated(self%dofmap)) then
+    call device_release(device_array(self%dofmap))
+    deallocate( self%dofmap)
+  end if
+  if (allocated(self%dofmap_size)) then
+    call device_release(device_array(self%dofmap_size))
+    deallocate( self%dofmap_size )
+  end if
 
   return
 end subroutine clear

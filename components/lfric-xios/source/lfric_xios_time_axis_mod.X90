@@ -542,7 +542,9 @@ contains
           call interp_field_1d( interpolating_field_ptr, interpolating_proxy, data_proxy, &
                                 self%time_data(1:self%window_size), self%window_size, self%current_window )
         else
+          call data_proxy%update_host()
           interpolating_proxy%data(:) = data_proxy%data(1::self%window_size)
+          call interpolating_proxy%update_device()
         end if
 
         ! If any spatial interpolated is needed then that is done here.
@@ -551,7 +553,9 @@ contains
         if ( present(regrid_proc) ) then
           call regrid_proc(model_field, interpolating_field, lowest_order_flag=regrid_lowest_order)
         else
+          call interpolating_proxy%update_host()
           model_proxy%data(:) = interpolating_proxy%data(:)
+          call model_proxy%update_device()
         end if
         ! Set halos dirty
         call model_proxy%set_dirty()
@@ -600,10 +604,12 @@ contains
     call xios_get_current_date(model_date)
 
     ! Split multi-data field into two fields for start and end time entry
+    call data_proxy%update_host()
     do t = 1, 2
       call field_time_entries(t)%initialise( model_proxy%vspace )
       time_entry_proxy = field_time_entries(t)%get_proxy()
       time_entry_proxy%data(:) = data_proxy%data(window_start+t-1::window_size)
+      call time_entry_proxy%update_device()
     end do
 
 

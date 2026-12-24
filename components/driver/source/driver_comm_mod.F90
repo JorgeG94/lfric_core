@@ -17,6 +17,7 @@
 !>
 module driver_comm_mod
 
+  use device_data_mod,       only: device_data_report
   use constants_mod,         only: i_def, l_def, str_longlong
   use driver_modeldb_mod,    only: modeldb_type
   use halo_comms_mod,        only: initialise_halo_comms, &
@@ -152,6 +153,9 @@ contains
 
     ! Finalise halo exchange functionality
     call finalise_halo_comms()
+
+    ! Say how much was copied between CPU and GPU memory
+    call device_data_report()
 
     ! Finalise the mpi object
     call modeldb%mpi%finalise()

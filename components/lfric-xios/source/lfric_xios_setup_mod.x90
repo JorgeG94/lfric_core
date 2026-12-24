@@ -311,6 +311,7 @@ contains
     do i = 1,3
       call coord_output(i)%initialise( vector_space = output_field_fs )
       proxy_coord_output(i) = coord_output(i)%get_proxy()
+      call proxy_coord_output(i)%update_host()
     end do
 
     ! Get mesh information
@@ -627,6 +628,7 @@ contains
       if (chi_p(i)%is_dirty(depth=exch_depth)) then
         call chi_p(i)%halo_exchange(depth=exch_depth)
       end if
+      call chi_p(i)%update_host()
     end do
 
     ! Loop over cells
@@ -814,6 +816,7 @@ contains
     ! Get proxies for coordinates so we can access them
     do i = 1,3
       proxy_coord_output(i) = coord_output(i)%get_proxy()
+      call proxy_coord_output(i)%update_host()
     end do
 
     ! Get the local value for undf
@@ -994,6 +997,7 @@ contains
     ! Get proxies for coordinates so we can access them
     do i = 1,3
       proxy_coord_output(i) = coord_output(i)%get_proxy()
+      call proxy_coord_output(i)%update_host()
     end do
 
     ! Get the local value for undf

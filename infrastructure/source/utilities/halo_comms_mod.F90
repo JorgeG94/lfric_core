@@ -11,9 +11,15 @@
 !>
 module halo_comms_mod
 
+  use, intrinsic :: iso_c_binding,   only : c_ptr
   use, intrinsic :: iso_fortran_env, only : real32, real64, int32
 
-  use constants_mod,         only: i_def, i_halo_index
+  use constants_mod,         only: i_def, i_halo_index, l_def
+  use device_data_mod,       only: device_address, device_array,         &
+                                   device_array_type,                    &
+                                   device_halo_through_host,             &
+                                   device_is_mapped, device_to_host,     &
+                                   host_address, host_to_device
   use linked_list_data_mod,  only: linked_list_data_type
   use lfric_mpi_mod,         only: global_mpi, get_lfric_datatype, &
                                    lfric_comm_type, lfric_datatype_type
@@ -177,6 +183,10 @@ module halo_comms_mod
     !> asynchronous halo exchange can be matched with the end
     type(xt_request) :: halo_request
 #endif
+    !> Whether the field must be copied to the GPU once its halo has arrived
+    logical(l_def) :: update_device = .false.
+    !> The field, if update_device is true
+    type(device_array_type) :: array
   contains
 
   end type halo_exchange_id_type
@@ -619,7 +629,11 @@ subroutine perform_halo_exchange_real32( data_with_halos, &
 
   ! Start a blocking (synchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call exchange_on_device(redist, device_array(data_with_halos))
+  else
+    call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_real32
@@ -646,7 +660,11 @@ subroutine perform_halo_exchange_real64( data_with_halos, &
 
   ! Start a blocking (synchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call exchange_on_device(redist, device_array(data_with_halos))
+  else
+    call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_real64
@@ -674,7 +692,11 @@ subroutine perform_halo_exchange_int32( data_with_halos, &
 
   ! Start a blocking (synchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call exchange_on_device(redist, device_array(data_with_halos))
+  else
+    call xt_redist_s_exchange(redist, data_with_halos, data_with_halos)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_int32
@@ -707,10 +729,16 @@ subroutine perform_halo_exchange_start_real32( data_with_halos, &
 
   ! Start a non-blocking (asynchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_a_exchange(redist, &
-                            data_with_halos, &
-                            data_with_halos, &
-                            halo_id%halo_request)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call start_exchange_on_device(redist, &
+                                  device_array(data_with_halos), &
+                                  halo_id)
+  else
+    call xt_redist_a_exchange(redist, &
+                              data_with_halos, &
+                              data_with_halos, &
+                              halo_id%halo_request)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_start_real32
@@ -743,10 +771,16 @@ subroutine perform_halo_exchange_start_real64( data_with_halos, &
 
   ! Start a non-blocking (asynchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_a_exchange(redist, &
-                            data_with_halos, &
-                            data_with_halos, &
-                            halo_id%halo_request)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call start_exchange_on_device(redist, &
+                                  device_array(data_with_halos), &
+                                  halo_id)
+  else
+    call xt_redist_a_exchange(redist, &
+                              data_with_halos, &
+                              data_with_halos, &
+                              halo_id%halo_request)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_start_real64
@@ -779,10 +813,16 @@ subroutine perform_halo_exchange_start_int32( data_with_halos, &
 
   ! Start a non-blocking (asynchronous) halo exchange
   redist => halo_routing%get_redist(depth)
-  call xt_redist_a_exchange(redist, &
-                            data_with_halos, &
-                            data_with_halos, &
-                            halo_id%halo_request)
+  if (device_is_mapped(device_array(data_with_halos))) then
+    call start_exchange_on_device(redist, &
+                                  device_array(data_with_halos), &
+                                  halo_id)
+  else
+    call xt_redist_a_exchange(redist, &
+                              data_with_halos, &
+                              data_with_halos, &
+                              halo_id%halo_request)
+  end if
 #endif
 
 end subroutine perform_halo_exchange_start_int32
@@ -802,9 +842,59 @@ subroutine perform_halo_exchange_finish( halo_id )
 #else
   ! Wait for the asynchronous halo exchange to complete
   call xt_request_wait(halo_id%halo_request)
+  if (halo_id%update_device) call host_to_device(halo_id%array)
 #endif
 
 end subroutine perform_halo_exchange_finish
+
+#ifndef NO_MPI
+!> @brief Exchanges the halo of a field that is on the GPU
+!> @param [in] redist The YAXT redistribution map
+!> @param [in] array  The field
+subroutine exchange_on_device( redist, array )
+
+  implicit none
+
+  type(xt_redist),         intent(in) :: redist
+  type(device_array_type), intent(in) :: array
+
+  type(halo_exchange_id_type) :: halo_id
+
+  call start_exchange_on_device( redist, array, halo_id )
+  call perform_halo_exchange_finish( halo_id )
+
+end subroutine exchange_on_device
+
+!> @brief Starts to exchange the halo of a field that is on the GPU
+!> @details GPU-aware MPI is given the field's address on the GPU, unless
+!>          LFRIC_GPU_HALO=cpu asks for a copy through the CPU. YAXT packs the
+!>          messages on the GPU only if the environment variable
+!>          XT_CONFIG_DEFAULT_EXCHANGE_METHOD is irecv_isend_ddt_packed.
+!> @param [in]  redist  The YAXT redistribution map
+!> @param [in]  array   The field
+!> @param [out] halo_id Identifies the exchange
+subroutine start_exchange_on_device( redist, array, halo_id )
+
+  implicit none
+
+  type(xt_redist),             intent(in)  :: redist
+  type(device_array_type),     intent(in)  :: array
+  type(halo_exchange_id_type), intent(out) :: halo_id
+
+  type(c_ptr) :: address
+
+  if (device_halo_through_host()) then
+    call device_to_host( array )
+    address = host_address( array )
+    halo_id%update_device = .true.
+    halo_id%array = array
+  else
+    address = device_address( array )
+  end if
+  call xt_redist_a_exchange( redist, address, address, halo_id%halo_request )
+
+end subroutine start_exchange_on_device
+#endif
 
 !> Private function to generate the halo exchange redistribution object
 !> to be used for future halo exchanges

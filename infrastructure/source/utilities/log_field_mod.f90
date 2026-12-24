@@ -102,6 +102,7 @@ contains
         log_level_error)
   end select
   fieldp = field%get_proxy()
+  call fieldp%update_host()
 
   do df = self%start_dof, self%end_dof
     write( log_scratch_space, '( I6, E16.8 )' ) df,fieldp%data( df )

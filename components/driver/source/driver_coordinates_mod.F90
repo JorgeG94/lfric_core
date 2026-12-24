@@ -160,6 +160,11 @@ contains
     local_mesh => mesh%get_local_mesh()
     panel_ncells = local_mesh%get_ncells_global_mesh()/local_mesh%get_num_panels_global_mesh()
 
+    ! Everything here is done on the CPU
+    call chi_proxy(1)%update_host()
+    call chi_proxy(2)%update_host()
+    call chi_proxy(3)%update_host()
+
     panel_id_proxy%data = 1.0_r_def
 
     if ( coord_system == coord_system_xyz .or. &
@@ -285,6 +290,11 @@ contains
     else
       call log_event('This coordinate system has not been implemented yet', LOG_LEVEL_ERROR)
     end if
+
+    call chi_proxy(1)%update_device()
+    call chi_proxy(2)%update_device()
+    call chi_proxy(3)%update_device()
+    call panel_id_proxy%update_device()
 
     ! As we have correctly set the chi fields into their full halos,
     ! mark their halos as clean, out to the full halo depth

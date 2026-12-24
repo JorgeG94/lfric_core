@@ -9,6 +9,7 @@
 module mesh_map_mod
 
 use constants_mod,         only: i_def, str_def
+use device_data_mod,       only: device_array, device_release
 use linked_list_data_mod,  only: linked_list_data_type
 use log_mod,               only: log_event, log_scratch_space, &
                                  LOG_LEVEL_ERROR, LOG_LEVEL_TRACE
@@ -247,7 +248,10 @@ implicit none
 
 class (mesh_map_type), intent(inout) :: self
 
-if (allocated(self%mesh_map)) deallocate( self%mesh_map)
+if (allocated(self%mesh_map)) then
+  call device_release(device_array(self%mesh_map))
+  deallocate( self%mesh_map)
+end if
 
 return
 end subroutine clear

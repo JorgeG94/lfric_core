@@ -152,6 +152,16 @@ subroutine add_field(self, field)
     call log_event( log_scratch_space, LOG_LEVEL_ERROR)
   end if
 
+  ! Adding a field copies its CPU values to new memory, which is not on the GPU
+  select type(field)
+    type is (field_real32_type)
+      call field%copy_to_host()
+    type is (field_real64_type)
+      call field%copy_to_host()
+    type is (integer_field_type)
+      call field%copy_to_host()
+  end select
+
   ! Finished checking - so the field must be good to add - so add it
   hash = mod(sum_string(trim(name)),self%get_table_len())
   call self%field_list(hash)%insert_item( field )

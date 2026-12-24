@@ -130,6 +130,7 @@ end type  coupler_exchange_2d_type
   class is (field_type)
     name        =  trim(adjustl(field%get_name()))
     field_proxy =  field%get_proxy()
+    call field_proxy%update_host()
   ndata       =  field_proxy%vspace%get_ndata()
   class default
     call log_event("Unexpected field type", log_level_error)
@@ -213,6 +214,7 @@ end type  coupler_exchange_2d_type
   class is (field_type)
     name        =  trim(adjustl(field%get_name()))
     field_proxy =  field%get_proxy()
+    call field_proxy%update_host()
     ndata       =  field_proxy%vspace%get_ndata()
   class default
     call log_event("Unexpected field type", log_level_error)
@@ -247,6 +249,7 @@ end type  coupler_exchange_2d_type
     end if
   end do
 
+  call field_proxy%update_device()
   call field_proxy%set_dirty()
 
   if( present(return_code) ) return_code = ierror
