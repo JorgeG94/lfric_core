@@ -264,10 +264,19 @@ contains
 
   subroutine device_min_max_real32(a, lowest, highest)
     implicit none
-    real(real32), target, contiguous, intent(in)  :: a(:)
-    real(real32),                     intent(out) :: lowest, highest
-    call device_use(device_array(a))
-    call min_max_real32(a, size(a), lowest, highest)
+    real(real32), target, intent(in)  :: a(:)
+    real(real32),         intent(out) :: lowest, highest
+    type(device_array_type) :: array
+    real(real32), pointer, contiguous :: same(:)
+    array = device_array(a)
+    if (array%nbytes == 0_int64) then
+      lowest  = huge(lowest)
+      highest = -huge(highest)
+      return
+    end if
+    call device_use(array)
+    call c_f_pointer(array%address, same, [size(a)])
+    call min_max_real32(same, size(a), lowest, highest)
     call device_done()
   end subroutine device_min_max_real32
 
@@ -288,10 +297,19 @@ contains
 
   subroutine device_min_max_real64(a, lowest, highest)
     implicit none
-    real(real64), target, contiguous, intent(in)  :: a(:)
-    real(real64),                     intent(out) :: lowest, highest
-    call device_use(device_array(a))
-    call min_max_real64(a, size(a), lowest, highest)
+    real(real64), target, intent(in)  :: a(:)
+    real(real64),         intent(out) :: lowest, highest
+    type(device_array_type) :: array
+    real(real64), pointer, contiguous :: same(:)
+    array = device_array(a)
+    if (array%nbytes == 0_int64) then
+      lowest  = huge(lowest)
+      highest = -huge(highest)
+      return
+    end if
+    call device_use(array)
+    call c_f_pointer(array%address, same, [size(a)])
+    call min_max_real64(same, size(a), lowest, highest)
     call device_done()
   end subroutine device_min_max_real64
 
@@ -549,110 +567,133 @@ contains
   ! Versions of device_array
   !============================================================================
 
+  !> The dummy arguments below have no CONTIGUOUS attribute on purpose. With
+  !> it, whether c_loc gives the address of the actual argument or of a copy is
+  !> up to the compiler when the actual is a pointer, and nvfortran (26.5, 26.9)
+  !> always makes a copy, so the copy was mapped and the array itself was not.
+  !> Without it the dummy is the actual argument, and contiguity is checked here.
+  subroutine not_contiguous()
+    implicit none
+    call log_event( 'device_array was given an array that is not contiguous', &
+                    LOG_LEVEL_ERROR )
+  end subroutine not_contiguous
+
   function array_real32_1(a) result(array)
     implicit none
-    real(real32), target, contiguous, intent(in) :: a(:)
+    real(real32), target, intent(in) :: a(:)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_real32_1
 
   function array_real32_2(a) result(array)
     implicit none
-    real(real32), target, contiguous, intent(in) :: a(:, :)
+    real(real32), target, intent(in) :: a(:, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_real32_2
 
   function array_real32_3(a) result(array)
     implicit none
-    real(real32), target, contiguous, intent(in) :: a(:, :, :)
+    real(real32), target, intent(in) :: a(:, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_real32_3
 
   function array_real32_4(a) result(array)
     implicit none
-    real(real32), target, contiguous, intent(in) :: a(:, :, :, :)
+    real(real32), target, intent(in) :: a(:, :, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_real32_4
 
   function array_real64_1(a) result(array)
     implicit none
-    real(real64), target, contiguous, intent(in) :: a(:)
+    real(real64), target, intent(in) :: a(:)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1))
     array%nbytes  = 8_int64 * size(a, kind=int64)
   end function array_real64_1
 
   function array_real64_2(a) result(array)
     implicit none
-    real(real64), target, contiguous, intent(in) :: a(:, :)
+    real(real64), target, intent(in) :: a(:, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1))
     array%nbytes  = 8_int64 * size(a, kind=int64)
   end function array_real64_2
 
   function array_real64_3(a) result(array)
     implicit none
-    real(real64), target, contiguous, intent(in) :: a(:, :, :)
+    real(real64), target, intent(in) :: a(:, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1))
     array%nbytes  = 8_int64 * size(a, kind=int64)
   end function array_real64_3
 
   function array_real64_4(a) result(array)
     implicit none
-    real(real64), target, contiguous, intent(in) :: a(:, :, :, :)
+    real(real64), target, intent(in) :: a(:, :, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1, 1))
     array%nbytes  = 8_int64 * size(a, kind=int64)
   end function array_real64_4
 
   function array_int32_1(a) result(array)
     implicit none
-    integer(int32), target, contiguous, intent(in) :: a(:)
+    integer(int32), target, intent(in) :: a(:)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_int32_1
 
   function array_int32_2(a) result(array)
     implicit none
-    integer(int32), target, contiguous, intent(in) :: a(:, :)
+    integer(int32), target, intent(in) :: a(:, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_int32_2
 
   function array_int32_3(a) result(array)
     implicit none
-    integer(int32), target, contiguous, intent(in) :: a(:, :, :)
+    integer(int32), target, intent(in) :: a(:, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_int32_3
 
   function array_int32_4(a) result(array)
     implicit none
-    integer(int32), target, contiguous, intent(in) :: a(:, :, :, :)
+    integer(int32), target, intent(in) :: a(:, :, :, :)
     type(device_array_type) :: array
     if (size(a) == 0) return
+    if (.not. is_contiguous(a)) call not_contiguous()
     array%address = c_loc(a(1, 1, 1, 1))
     array%nbytes  = 4_int64 * size(a, kind=int64)
   end function array_int32_4
