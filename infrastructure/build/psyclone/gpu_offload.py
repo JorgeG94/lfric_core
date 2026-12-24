@@ -43,7 +43,10 @@ PSyclone optimisation script that runs LFRic loops on a GPU.
 The environment variable LFRIC_OFFLOAD_DIRECTIVES, which nvfortran.mk also
 reads, selects how the loops are written:
 
-    dc,  dc_uniform     Fortran "do concurrent"
+    dc                  Fortran "do concurrent", with explicit data transfers
+    dc_managed,
+    dc_uniform          the same with managed or unified memory
+    dc_emulated         like dc, but the "GPU" is other memory on the CPU
     acc, acc_uniform    OpenACC directives
     omp, omp_uniform    OpenMP target directives
 
@@ -76,6 +79,7 @@ except ImportError:
     # PSyclone < 3.4
     from psyclone.domain.common.transformations import KernelModuleInlineTrans
 
+from device_data import DeviceDataTrans
 from do_concurrent import DoConcurrentTrans, MarkKernelPureTrans
 
 OFFLOAD_DIRECTIVES = os.getenv("LFRIC_OFFLOAD_DIRECTIVES", "none")
@@ -159,7 +163,17 @@ class _DoConcurrent:
     dof_loop = cell_loop
 
 
-_BACKENDS = {"acc": _OpenACC, "omp": _OpenMP, "dc": _DoConcurrent}
+# How to write loops, and whether to add the calls that move data.
+_SETTINGS = {
+    "acc": (_OpenACC, False),
+    "acc_uniform": (_OpenACC, False),
+    "omp": (_OpenMP, False),
+    "omp_uniform": (_OpenMP, False),
+    "dc": (_DoConcurrent, True),
+    "dc_emulated": (_DoConcurrent, True),
+    "dc_managed": (_DoConcurrent, False),
+    "dc_uniform": (_DoConcurrent, False),
+}
 
 
 # -----------------------------------------------------------------------------
@@ -237,12 +251,12 @@ def trans(psyir):
     :type psyir: :py:class:`psyclone.psyir.nodes.FileContainer`
 
     """
-    name = OFFLOAD_DIRECTIVES.removesuffix("_uniform")
-    if name not in _BACKENDS:
-        print(f"LFRIC_OFFLOAD_DIRECTIVES must be one of {list(_BACKENDS)}, "
-              f"with or without '_uniform', but is '{OFFLOAD_DIRECTIVES}'.")
+    if OFFLOAD_DIRECTIVES not in _SETTINGS:
+        print(f"LFRIC_OFFLOAD_DIRECTIVES must be one of {list(_SETTINGS)}, "
+              f"but is '{OFFLOAD_DIRECTIVES}'.")
         sys.exit(-1)
-    backend = _BACKENDS[name]()
+    backend_class, move_data = _SETTINGS[OFFLOAD_DIRECTIVES]
+    backend = backend_class()
     cpu_region_trans = OMPParallelTrans()
     cpu_loop_trans = LFRicOMPLoopTrans()
 
@@ -270,3 +284,9 @@ def trans(psyir):
                 continue
             cpu_region_trans.apply(loop)
             cpu_loop_trans.apply(loop, options={"reprod": True})
+
+        if move_data:
+            data_trans = DeviceDataTrans()
+            for node in subroutine.children[:]:
+                if node.walk(Loop):
+                    data_trans.apply(node)

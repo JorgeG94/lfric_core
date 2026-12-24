@@ -60,6 +60,12 @@ else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "acc_uniform")
 else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc")
     # -acc is needed as well as -stdpar, to build the kernels that are called
     # from "do concurrent" loops and are marked "acc routine".
+    #
+    # The GPU has its own memory here. device_data_mod moves the data.
+    FFLAGS_OPENMP  = -stdpar=gpu -acc=gpu -gpu=mem:separate -mp=multicore
+    LDFLAGS_OPENMP = -stdpar=gpu -acc=gpu -gpu=mem:separate -mp=multicore -cuda
+    FPP_VERSION_MACROS += -DLFRIC_DEVICE_SEPARATE
+else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc_managed")
     FFLAGS_OPENMP  = -stdpar=gpu -acc=gpu -gpu=mem:managed -mp=multicore
     LDFLAGS_OPENMP = -stdpar=gpu -acc=gpu -gpu=mem:managed -mp=multicore -cuda
 else ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc_uniform")

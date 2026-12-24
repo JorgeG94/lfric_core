@@ -56,8 +56,13 @@ FFLAGS_FASTD_RUNTIME      = $(FFLAGS_RUNTIME)
 FFLAGS_FORTRAN_STANDARD   = -std=f2008
 # Reductions in "do concurrent" loops are Fortran 2023. GFortran runs these
 # loops in order on the CPU, which is useful for checking the generated code.
-ifneq ($(filter dc dc_uniform, $(LFRIC_OFFLOAD_DIRECTIVES)),)
+ifneq ($(filter dc dc_%, $(LFRIC_OFFLOAD_DIRECTIVES)),)
   FFLAGS_FORTRAN_STANDARD = -std=f2023
+endif
+# "dc_emulated" uses other CPU memory in place of a GPU's, so that a missing
+# copy to or from the GPU gives a wrong answer. See device_data_mod.
+ifeq ("$(LFRIC_OFFLOAD_DIRECTIVES)", "dc_emulated")
+  FPP_VERSION_MACROS += -DLFRIC_DEVICE_EMULATED
 endif
 
 LDFLAGS_COMPILER =
