@@ -1,14 +1,22 @@
 # First GPU tests
 
-`run_gpu_tests.sh` builds and runs two tests on an NVIDIA GPU node.
+`run_gpu_tests.sh` builds and runs three tests on an NVIDIA GPU node.
 
     cd <somewhere with a few GB of space>
+    <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh data
     <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh halo
     <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh model
 
 Everything is built under `./gpu-test-work`, with one log file per step. The
 settings (GPU type, MPI wrappers, number of ranks) are listed at the top of the
 script. The script does not install anything.
+
+## `data`: copies between the CPU and the GPU
+
+A small program that checks `device_data_mod`, the module that keeps copies of
+LFRic's arrays on the GPU. It needs one GPU and `nvfortran`, and takes seconds,
+so run it first. The two copies of each array are given different values, so a
+copy that does not happen, or that should not have, is noticed.
 
 ## `halo`: exchange a field from GPU memory
 
@@ -30,13 +38,19 @@ It needs:
 - autoconf, automake, libtool and patch, to build YAXT 0.12.2.2, which is downloaded
   (set `YAXT_SRC` if the node has no internet access)
 
-Two changes are made to how YAXT is built:
+Three changes are made to how YAXT is built:
 
 - nvfortran 26.5 and 26.9 cannot compile programs that use YAXT's module in its
   default form, so YAXT is configured with `acx_cv_fc_abstract_interface=no`.
   `nvfortran_reexport.f90` is a small reproducer.
+- `yaxt_send_displacement.patch` corrects the data that YAXT sends. When the
+  points of a message are contiguous, the exchange method that packs on the GPU
+  (`irecv_isend_ddt_packed`) sends the start of the field instead. This happens
+  on the CPU as well, and it crashed `simple_diffusion` on two ranks. **LFRic
+  must not be run with that method and an unpatched YAXT.** The `halo` test does
+  not have such messages, so it did not show this.
 - `yaxt_parallel_pack.patch` makes YAXT share the packing of a message between
-  GPU threads. `YAXT_PATCH=0` builds YAXT without it, for comparison.
+  GPU threads. `YAXT_PATCH=0` builds YAXT without this one, for comparison.
 
 Between two V100s, with the patch, an exchange from GPU memory took about 0.1 ms
 at all three sizes. Without it, it took between 1.5 and 26.5 ms.
@@ -49,11 +63,22 @@ PSyclone nor NetCDF.
 
 ## `model`: `do concurrent` against the CPU
 
-`simple_diffusion` is built twice, for the CPU and with `do concurrent` for the
-GPU. Both are run on one rank, and the final checksums must agree to a relative
-difference of 1e-12. The script also checks that loops were launched on the GPU.
+`simple_diffusion` is built for the CPU and with `do concurrent` for the GPU.
+Both are run for 300 time steps, on one rank and then on two with a GPU each
+(`MODEL_RANKS`), and the final checksums must agree to a relative difference of
+1e-12. On two ranks the halos are exchanged straight from GPU memory, and then
+once more through the CPU (`LFRIC_GPU_HALO=cpu`).
 
-In addition to the above it needs one GPU, PSyclone 3.3.1, rose-picker, Jinja2
+The GPU has its own memory in the `dc` build, and all copies are explicit. For
+each run the script prints
+
+- how many arrays LFRic created on the GPU and copied each way in the whole run;
+- what the NVIDIA runtime launched and copied in one time step. This is the
+  difference between a run of 20 steps and one of 10, divided by 10, so set-up
+  is not included. LFRic asks for no copies during a time step. Large copies
+  here are ones that the compiler added by itself.
+
+In addition to the above it needs PSyclone 3.3.1, rose-picker, Jinja2
 and a NetCDF-Fortran built with `nvfortran`. The Python tools can go in an
 environment of their own, which has no compilers to get in the way:
 
@@ -81,7 +106,8 @@ when a temporary of the type was finalised. The generic now comes after the
 last specific binding, which avoids it. `nvfortran_binding_table.f90` is a
 small reproducer; 26.5 is not affected.
 
-On one V100, with nvfortran 26.9 (`GPU_ARCH=cc70`), the `dc` and `acc` builds
+With managed memory (now `dc_managed`), on one V100 with nvfortran 26.9
+(`GPU_ARCH=cc70`), the `dc` and `acc` builds
 both launched 1213 loops on the GPU and matched the CPU to a relative
 difference of 1.2e-14. The runs took 1.9 s (CPU), 2.7 s (`dc`) and 2.6 s
 (`acc`); the C24 mesh is too small for the GPU to pay off.
@@ -92,6 +118,13 @@ Set `LFRIC_OFFLOAD_DIRECTIVES` to `dc` and use the `gpu` optimisation script:
 
     make build PSYCLONE_TRANSFORMATION=gpu LFRIC_OFFLOAD_DIRECTIVES=dc
 
+Other values:
+
+- `dc_managed`, `dc_uniform`: the same with managed or unified memory, and
+  without the explicit copies.
+- `dc_emulated`: for GFortran. Other memory on the CPU stands in for the GPU's,
+  so a missing copy gives a wrong answer without a GPU.
+
 `acc` (OpenACC) and `omp` (OpenMP offload) use the same script. The application
 needs an `optimisation/gpu/psykal/global.py`; see the one in
 `applications/simple_diffusion`. The work is done in
@@ -99,13 +132,33 @@ needs an `optimisation/gpu/psykal/global.py`; see the one in
 
 Limits at present:
 
-- `dc` uses managed memory, like `acc` and `omp`. Explicit data transfers are
-  still to be written.
-- LFRic's own halo exchange still goes through the CPU.
+- `acc` and `omp` still use managed memory.
+- Fields that are read or written outside the PSy-layer need a call before or
+  after. This is done for lfric_core and not yet for lfric_apps.
+- Sums over a field (inner products, for example) are done on the CPU, which
+  copies the field back.
 - A kernel that calls other routines, or that PSyclone cannot analyse, stays on
   the CPU, where it uses OpenMP threads.
 
+## How the data gets to the GPU
+
+`infrastructure/source/utilities/device_data_mod.F90` explains this in full.
+There is one rule: once an array has been copied to the GPU, the GPU copy is the
+right one, and until then the CPU copy is. There are no flags to keep up to date.
+
+- PSyclone puts `device_use` before every loop on the GPU, for each array in it.
+  The first call copies the array and later ones do nothing. Loops that stay on
+  the CPU copy their fields back first, and return what they changed.
+- Fields are created on the GPU when they are initialised, and removed when they
+  are finalised.
+- Code outside the PSy-layer calls `update_host` on a field's proxy before it
+  uses the data, and `update_device` after changing it.
+- The halo exchange gives YAXT the GPU address of the field. This needs a
+  GPU-aware MPI, and `XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed`
+  to pack the messages on the GPU.
+
 ## Without a GPU
 
-`CHECK_ON_CPU=1` runs both tests with GNU compilers. That checks the script and
-the generated code, but nothing about GPUs.
+`CHECK_ON_CPU=1` runs the tests with GNU compilers. The `data` and `model` tests
+then use other CPU memory in place of the GPU's (`dc_emulated`). That finds
+missing copies, but says nothing about GPUs or `nvfortran`.

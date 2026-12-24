@@ -1,0 +1,30 @@
+Start a packed message at the displacement of its data.
+
+The exchange method irecv_isend_ddt_packed adds the displacement of a message
+to the address where received data goes, but not to the address that data to be
+sent comes from. When the points of a message are contiguous, YAXT describes
+them as a displacement and a count, so the message then holds the start of the
+field instead. This affects LFRic, for example on two ranks.
+
+--- a/src/xt_exchanger_irecv_isend_ddt_packed.c
++++ b/src/xt_exchanger_irecv_isend_ddt_packed.c
+@@ -172,7 +172,8 @@
+     MPI_Aint extent, lb;
+     xt_mpi_call(MPI_Type_get_extent(send_msgs[i].datatype, &lb, &extent), base->comm);
+     xt_ddt_pack_internal(
+-      CAST_MPI_SEND_BUF(src_data), (size_t)send_msgs[i].count, ddts[nrecv+i],
++      (const unsigned char *)src_data + send_msgs[i].displacement,
++      (size_t)send_msgs[i].count, ddts[nrecv+i],
+       send_buffer + ofs, extent, src_data_memtype);
+     xt_mpi_call(a_send(send_buffer + ofs, (int)send_size, MPI_BYTE,
+                        send_msgs[i].rank,
+@@ -268,7 +269,8 @@
+     MPI_Aint extent, lb;
+     xt_mpi_call(MPI_Type_get_extent(send_msgs[i].datatype, &lb, &extent), base->comm);
+     xt_ddt_pack_internal(
+-      src_data, (size_t)send_msgs[i].count, send_ddt, buffers[nrecv + i],
++      (const unsigned char *)src_data + send_msgs[i].displacement,
++      (size_t)send_msgs[i].count, send_ddt, buffers[nrecv + i],
+       extent, src_data_memtype);
+     xt_mpi_call(a_send(
+                   buffers[nrecv + i], (int)buffer_size, MPI_BYTE,

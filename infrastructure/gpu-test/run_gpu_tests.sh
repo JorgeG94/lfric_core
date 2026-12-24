@@ -6,10 +6,11 @@
 ##############################################################################
 # Builds and runs LFRic's first GPU tests. See README.md in this directory.
 #
+#   run_gpu_tests.sh data    copy arrays between the CPU and one GPU
 #   run_gpu_tests.sh halo    exchange one field between GPUs with YAXT
 #   run_gpu_tests.sh model   run simple_diffusion with "do concurrent" on the
 #                            GPU and compare it with the CPU
-#   run_gpu_tests.sh all     both
+#   run_gpu_tests.sh all     all three
 #
 # Settings, as environment variables:
 #   WORK         where to build                 (default: ./gpu-test-work)
@@ -19,10 +20,12 @@
 #   RANKS        ranks for the halo test        (default: 2)
 #   YAXT_SRC     unpacked YAXT source           (default: downloaded)
 #   YAXT_DIR     an installed YAXT to use instead of building one
-#   YAXT_PATCH   set to 0 to build YAXT as shipped, with its slow GPU packing
+#   YAXT_PATCH   set to 0 to build YAXT with its original, slow GPU packing
 #   JOBS         parallel build jobs            (default: 8)
 #   MODEL_VARIANTS GPU builds of the model test   (default: dc; "dc acc" also
 #                runs OpenACC, which uses the same PSyclone script)
+#   MODEL_RANKS  numbers of ranks for the model  (default: "1 2"). There must be
+#                a GPU for each rank.
 #   CHECK_ON_CPU set to 1 to try the script with GNU compilers and no GPU
 ##############################################################################
 set -euo pipefail
@@ -39,6 +42,7 @@ JOBS=${JOBS:-8}
 CHECK_ON_CPU=${CHECK_ON_CPU:-0}
 YAXT_PATCH=${YAXT_PATCH:-1}
 MODEL_VARIANTS=${MODEL_VARIANTS:-dc}
+MODEL_RANKS=${MODEL_RANKS:-1 2}
 
 YAXT_VERSION=0.12.2.2
 YAXT_URL=https://github.com/pism/yaxt-mirror/archive/v$YAXT_VERSION.tar.gz
@@ -55,22 +59,22 @@ logged() {
 }
 
 if [ "$CHECK_ON_CPU" = 1 ]; then
-  ACC=() ; TEST_FLAGS=()
+  ACC=() ; TEST_FLAGS=(-std=f2023) ; DATA_MACRO=LFRIC_DEVICE_EMULATED
 else
   "$MPIFC" --version 2>&1 | grep -qi nvfortran || die "$MPIFC is not nvfortran"
   "$MPICC" --version 2>&1 | grep -qi "nvc " || die "$MPICC is not nvc"
   # Explicit copies only: nothing reaches the GPU unless the code sends it.
   ACC=(-acc=gpu "-gpu=${GPU_ARCH:+$GPU_ARCH,}mem:separate")
-  TEST_FLAGS=("${ACC[@]}" -cuda)
+  TEST_FLAGS=("${ACC[@]}" -cuda) ; DATA_MACRO=LFRIC_DEVICE_SEPARATE
 fi
 
 ##############################################################################
 build_yaxt() {
   if [ -n "${YAXT_DIR:-}" ]; then return; fi
   local kind=yaxt
-  [ "$YAXT_PATCH" = 1 ] || kind=yaxt-as-shipped
+  [ "$YAXT_PATCH" = 1 ] || kind=yaxt-slow-pack
   YAXT_DIR=$WORK/$kind
-  if [ -e "$YAXT_DIR/done-2" ]; then return; fi
+  if [ -e "$YAXT_DIR/done-3" ]; then return; fi
   echo "Building YAXT in $WORK/$kind-build"
   need autoreconf "Load autoconf, automake and libtool."
   if [ -z "${YAXT_SRC:-}" ]; then
@@ -87,8 +91,11 @@ build_yaxt() {
   # Work on a copy, so that the source given is not changed.
   local src=$WORK/$kind-src
   rm -rf "$YAXT_DIR" "$src"; cp -r "$YAXT_SRC" "$src"
+  need patch "Install it."
+  # Without this, messages that are packed on the GPU can hold the wrong data.
+  logged "$WORK/$kind-patch-send.log" \
+    patch --batch --forward -d "$src" -p1 -i "$HERE/yaxt_send_displacement.patch"
   if [ "$YAXT_PATCH" = 1 ]; then
-    need patch "Install it, or set YAXT_PATCH=0."
     logged "$WORK/$kind-patch.log" \
       patch --batch --forward -d "$src" -p1 -i "$HERE/yaxt_parallel_pack.patch"
   fi
@@ -124,7 +131,7 @@ build_yaxt() {
     grep -q "define HAVE_CUDA 1" "$WORK/$kind-build/include/config.h" ||
       die "YAXT was built without CUDA support. See $WORK/$kind-configure.log"
   fi
-  touch "$YAXT_DIR/done-2"
+  touch "$YAXT_DIR/done-3"
 }
 
 ##############################################################################
@@ -162,26 +169,91 @@ build_model() {
      logged "$WORK/model-$name.log" make -j "$JOBS" build)
 }
 
+# Gives each rank a GPU of its own, before MPI or the program can pick one.
+write_gpu_wrapper() {
+  cat > "$WORK/one-gpu-per-rank.sh" << 'EOF'
+#!/usr/bin/env bash
+rank=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+  IFS=, read -r -a gpus <<< "$CUDA_VISIBLE_DEVICES"
+  export CUDA_VISIBLE_DEVICES=${gpus[$((rank % ${#gpus[@]}))]}
+else
+  export CUDA_VISIBLE_DEVICES=$rank
+fi
+exec "$@"
+EOF
+  chmod +x "$WORK/one-gpu-per-rank.sh"
+}
+
+# run_model <build> <ranks> <steps> <name of this run> [NAME=value ...]
 run_model() {
-  local name=$1 dir=$WORK/model-$1-run
+  local build=$1 ranks=$2 steps=$3 run=$4 dir=$WORK/run-$4
+  shift 4
   rm -rf "$dir"; mkdir -p "$dir"
   cp "$CORE"/applications/simple_diffusion/example/{configuration.nml,mesh_C24.nc} "$dir"
   # Without XIOS there is no output. The coordinate settings are those of the
   # rose-stem test: with the ones in the example the answer becomes NaN.
   sed -i -e "s/use_xios_io *=.*/use_xios_io = .false./" \
          -e "s/write_diag *=.*/write_diag = .false./" \
+         -e "s/timestep_end *=.*/timestep_end = '$steps'/" \
          -e "s/coord_space=.*/coord_space='Wchi'/" \
          -e "s/coord_system=.*/coord_system='xyz'/" "$dir/configuration.nml"
   # One thread, so that the random initial field is the same in every run.
-  # NVCOMPILER_ACC_NOTIFY=1 logs every loop that is launched on the GPU.
   local t0 t1
   t0=$(date +%s.%N)
   (cd "$dir" &&
-     export OMP_NUM_THREADS=1 NVCOMPILER_ACC_NOTIFY=1 &&
-     logged "$WORK/model-$name-run.log" $MPIRUN -n 1 \
-       "$WORK/model-$name-bin/simple_diffusion" configuration.nml)
+     export OMP_NUM_THREADS=1 "$@" &&
+     logged "$WORK/run-$run.log" $MPIRUN -n "$ranks" \
+       "$WORK/one-gpu-per-rank.sh" \
+       "$WORK/model-$build-bin/simple_diffusion" configuration.nml)
   t1=$(date +%s.%N)
-  printf '  %s run: %.2f s\n' "$name" "$(echo "$t1 - $t0" | bc)"
+  printf '    %.2f s\n' "$(echo "$t1 - $t0" | bc)"
+}
+
+# What the NVIDIA runtime launched and copied in a run: loops, uploads and
+# their bytes, downloads and their bytes.
+gpu_events() {
+  awk '
+    function bytes(  value) {
+      value = $0
+      if (!sub(/.*bytes=/, "", value)) return 0
+      sub(/[^0-9].*/, "", value)
+      return value + 0
+    }
+    /launch CUDA kernel/   { loops++ }
+    /upload CUDA data/     { up++;   up_bytes   += bytes() }
+    /download CUDA data/   { down++; down_bytes += bytes() }
+    END { print loops+0, up+0, up_bytes+0, down+0, down_bytes+0 }' "$1"
+}
+
+# Two short runs of different length tell what one more time step costs.
+report_step() {
+  local build=$1 ranks=$2 run=$1-$2-step; shift 2
+  run_model "$build" "$ranks" 10 "$run-10" NVCOMPILER_ACC_NOTIFY=3 "$@"
+  run_model "$build" "$ranks" 20 "$run-20" NVCOMPILER_ACC_NOTIFY=3 "$@"
+  local short long
+  short=$(gpu_events "$WORK/run-$run-10.log")
+  long=$(gpu_events "$WORK/run-$run-20.log")
+  [ "${short%% *}" -gt 0 ] || die "nothing ran on the GPU"
+  echo "$short $long" | awk '{
+    printf "    each time step, all ranks together:\n"
+    printf "      loops launched on the GPU %8.1f\n", ($6 - $1) / 10
+    printf "      copies to the GPU         %8.1f, %.0f bytes\n", \
+           ($7 - $2) / 10, ($8 - $3) / 10
+    printf "      copies back to the CPU    %8.1f, %.0f bytes\n", \
+           ($9 - $4) / 10, ($10 - $5) / 10 }'
+}
+
+# The totals that device_data_mod logs. Lines of several ranks may be mixed.
+report_totals() {
+  sed -n -E 's/.*INFO : ((Arrays|Copies) .*)/    \1/p' "$WORK/run-$1.log" |
+    awk '!seen[$1 $2 $3 $4 $5]++'
+}
+
+compare_with_cpu() {
+  python3 -I "$HERE/compare_checksums.py" \
+    "$WORK/run-cpu-$1/simple_diffusion-checksums.txt" \
+    "$WORK/run-$2/simple_diffusion-checksums.txt"
 }
 
 model_test() {
@@ -189,32 +261,76 @@ model_test() {
   need psyclone "Install PSyclone 3.3.1."
   need rose_picker "Install rose-picker."
   need nf-config "Load NetCDF-Fortran built with the same compiler."
-  local v launches
+  write_gpu_wrapper
+  # The exchange method of YAXT that can pack and unpack on a GPU.
+  export XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed
+  local v offload ranks failed=0
   echo "Building simple_diffusion for the CPU, then for the GPU: $MODEL_VARIANTS"
   # YAXT is built with OpenACC, so the CPU build links its runtime too. The
   # model code itself is still compiled without any offload.
   build_model cpu nci-gadi "" "${ACC[0]:-}"
-  for v in $MODEL_VARIANTS; do build_model "$v" gpu "$v"; done
-  echo "Running"
-  run_model cpu
-  for v in $MODEL_VARIANTS; do run_model "$v"; done
   for v in $MODEL_VARIANTS; do
-    echo "--------------------------------------------------------------------"
-    echo "$v against the CPU"
-    if [ "$CHECK_ON_CPU" != 1 ]; then
-      launches=$(grep -c "launch CUDA kernel" "$WORK/model-$v-run.log" || true)
-      echo "Loops launched on the GPU: $launches"
-      [ "$launches" -gt 0 ] || die "nothing ran on the GPU"
-    fi
-    python3 -I "$HERE/compare_checksums.py" \
-      "$WORK"/model-{cpu,$v}-run/simple_diffusion-checksums.txt
+    offload=$v
+    [ "$CHECK_ON_CPU$v" != 1dc ] || offload=dc_emulated
+    build_model "$v" gpu "$offload"
   done
+  for ranks in $MODEL_RANKS; do
+    echo "===================================================================="
+    echo "$ranks rank(s), 300 time steps"
+    echo "cpu"
+    run_model cpu "$ranks" 300 "cpu-$ranks"
+    for v in $MODEL_VARIANTS; do
+      echo "$v"
+      run_model "$v" "$ranks" 300 "$v-$ranks"
+      report_totals "$v-$ranks"
+      compare_with_cpu "$ranks" "$v-$ranks" || failed=1
+      [ "$CHECK_ON_CPU" = 1 ] || report_step "$v" "$ranks"
+    done
+    if [ "$ranks" -gt 1 ] && [[ " $MODEL_VARIANTS " == *" dc "* ]]; then
+      echo "dc, with halos through the CPU"
+      run_model dc "$ranks" 300 "dc-$ranks-cpu-halo" LFRIC_GPU_HALO=cpu
+      report_totals "dc-$ranks-cpu-halo"
+      compare_with_cpu "$ranks" "dc-$ranks-cpu-halo" || failed=1
+    fi
+  done
+  [ "$failed" = 0 ] || die "at least one run differs from the CPU"
+}
+
+##############################################################################
+data_test() {
+  echo "Building the data test"
+  # device_data_mod needs only these three things from LFRic's log_mod.
+  mkdir -p "$WORK/data"
+  cat > "$WORK/data/log_mod.f90" << 'EOF'
+module log_mod
+  use, intrinsic :: iso_fortran_env, only: int32
+  implicit none
+  integer(int32), parameter :: LOG_LEVEL_ERROR = 200, LOG_LEVEL_INFO = 100
+  character(1024) :: log_scratch_space
+contains
+  subroutine log_event(message, level)
+    character(*),   intent(in) :: message
+    integer(int32), intent(in) :: level
+    write(*, '(A)') trim(message)
+    if (level >= LOG_LEVEL_ERROR) error stop
+  end subroutine log_event
+end module log_mod
+EOF
+  local stdpar=()
+  [ "$CHECK_ON_CPU" = 1 ] || stdpar=(-stdpar=gpu)
+  (cd "$WORK/data" &&
+     logged "$WORK/data-build.log" "$MPIFC" -O2 "${stdpar[@]}" \
+       "${TEST_FLAGS[@]}" -D$DATA_MACRO -o data_test log_mod.f90 \
+       "$CORE/infrastructure/source/utilities/device_data_mod.F90" \
+       "$HERE/device_data_test.F90")
+  "$WORK/data/data_test"
 }
 
 ##############################################################################
 case "${1:-}" in
+  data)  data_test ;;
   halo)  halo_test ;;
   model) model_test ;;
-  all)   halo_test; model_test ;;
-  *)     sed -n '8,25p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  all)   data_test; halo_test; model_test ;;
+  *)     sed -n '8,29p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac
