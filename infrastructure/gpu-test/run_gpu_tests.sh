@@ -420,7 +420,8 @@ EOF
 ##############################################################################
 data_test() {
   echo "Building the data test"
-  # device_data_mod needs only these three things from LFRic's log_mod.
+  local source="$CORE/infrastructure/source/utilities"
+  # The modules need only these three things from LFRic's log_mod.
   mkdir -p "$WORK/data"
   cat > "$WORK/data/log_mod.f90" << 'EOF'
 module log_mod
@@ -442,9 +443,12 @@ EOF
   (cd "$WORK/data" &&
      logged "$WORK/data-build.log" "$MPIFC" -O2 "${stdpar[@]}" \
        "${TEST_FLAGS[@]}" -D$DATA_MACRO -o data_test log_mod.f90 \
-       "$CORE/infrastructure/source/utilities/device_data_mod.F90" \
+       -DRDEF_PRECISION=64 -DR_SOLVER_PRECISION=32 -DR_TRAN_PRECISION=64 \
+      -DR_BL_PRECISION=64 "$source/constants_mod.F90" \
+      "$source/device_data_mod.F90" "$source/kernel_work_mod.F90" \
        "$HERE/device_data_test.F90")
-  "$WORK/data/data_test"
+  # Little memory for work arrays, so that a loop has to be split.
+  LFRIC_GPU_WORK_MB=1 "$WORK/data/data_test"
 }
 
 ##############################################################################

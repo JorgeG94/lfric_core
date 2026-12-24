@@ -1,0 +1,708 @@
+##############################################################################
+# (c) Crown copyright 2026 Met Office. All rights reserved.
+# The file LICENCE, distributed with this code, contains details of the terms
+# under which the code may be used.
+##############################################################################
+"""
+PSyclone extension that moves the work arrays of kernels out of GPU loops.
+
+A kernel may declare a local array whose size it is given at run time:
+
+    real(kind=r_def), dimension(0:nlayers-1) :: idx2
+
+On a GPU every column then allocates memory while the loop runs. nvfortran
+takes it from a small heap, which is slow and fails when the heap is full.
+
+Here the kernel gets a copy, with "_work" added to its name, in which such
+arrays are arguments. The PSy-layer hands each column its own part of memory
+that was allocated once, by LFRic's kernel_work_mod. So that this memory stays
+small, a long loop is cut into batches of columns:
+
+    call work_count(idx2_work, nlayers)
+    work_batch = work_batch_size(loop0_stop - loop0_start + 1)
+    call work_array(idx2_work, nlayers, work_batch)
+    do work_first = loop0_start, loop0_stop, work_batch
+      do concurrent (cell = work_first:min(work_first + work_batch - 1, &
+                                           loop0_stop))
+        call some_kernel_code_work(..., idx2_work(:,cell - work_first + 1))
+      end do
+    end do
+
+An array stays where it is, and a message says so, if its size cannot be worked
+out before the loop. The source of the kernel is not changed.
+
+"""
+import os
+
+from psyclone.domain.lfric import LFRicTypes
+from psyclone.psyir.nodes import (
+    ArrayReference,
+    Assignment,
+    BinaryOperation,
+    Call,
+    Container,
+    IntrinsicCall,
+    Literal,
+    Loop,
+    Node,
+    Range,
+    Reference,
+    RegionDirective,
+    Routine,
+    StructureReference,
+    UnaryOperation,
+)
+from psyclone.psyir.symbols import (
+    ArgumentInterface,
+    ArrayType,
+    AutomaticInterface,
+    ContainerSymbol,
+    DataSymbol,
+    ImportInterface,
+    RoutineSymbol,
+    ScalarType,
+    SymbolError,
+    UnsupportedFortranType,
+)
+from psyclone.psyGen import Transformation
+from psyclone.psyir.backend.fortran import FortranWriter
+from psyclone.psyir.transformations import TransformationError
+
+from do_concurrent import DoConcurrentDirective
+
+_MODULE = "kernel_work_mod"
+
+_ADD = BinaryOperation.Operator.ADD
+_SUB = BinaryOperation.Operator.SUB
+_MUL = BinaryOperation.Operator.MUL
+_DIV = BinaryOperation.Operator.DIV
+_MIN = IntrinsicCall.Intrinsic.MIN
+_MAXVAL = IntrinsicCall.Intrinsic.MAXVAL
+
+
+class _Unsuitable(Exception):
+    """ Says why something has to stay as it is. """
+
+
+def _one():
+    """ :returns: the number 1. """
+    return Literal("1", LFRicTypes("LFRicIntegerScalarDataType")())
+
+
+# -----------------------------------------------------------------------------
+class WorkArrayNode(RegionDirective):
+    """
+    Marks an outermost loop nest whose kernels may have work arrays. They are
+    moved when it is lowered, because only then are the kernels' arguments
+    known. The node never appears in the generated code.
+    """
+
+    def lower_to_language_level(self):
+        """
+        Lowers the loop nest and moves the work arrays out of it.
+
+        :returns: the lowered loop nest.
+        :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+        """
+        for child in self.dir_body.children[:]:
+            child.lower_to_language_level()
+        before = []
+        for directive in self.walk(DoConcurrentDirective):
+            before += self._move_out(directive)
+
+        parent, position = self.parent, self.position
+        nest = [child.detach() for child in self.dir_body.children[:]]
+        self.detach()
+        for offset, node in enumerate(before + nest):
+            parent.addchild(node, position + offset)
+        return nest[-1]
+
+    def _move_out(self, directive):
+        """
+        :param directive: a lowered loop over cells.
+        :type directive: :py:class:`DoConcurrentDirective`
+
+        :returns: what to do before the loop nest.
+        :rtype: list[:py:class:`psyclone.psyir.nodes.Node`]
+
+        """
+        loop = directive.dir_body[0]
+        table = self.ancestor(Routine).symbol_table
+        work = []
+        for call in loop.loop_body.walk(Call):
+            if isinstance(call, IntrinsicCall):
+                continue
+            work += self._change_call(call, loop, table)
+        if not work:
+            return []
+
+        integer = LFRicTypes("LFRicIntegerScalarDataType")
+        batch = _shared_symbol(table, "work_batch", integer())
+        first = _shared_symbol(table, "work_first", integer())
+
+        before = [
+            Call.create(_procedure(table, "work_count"),
+                        [Reference(symbol), size.copy()])
+            for symbol, size in work]
+        before.append(Assignment.create(
+            Reference(batch),
+            Call.create(_procedure(table, "work_batch_size", integer()),
+                        [self._number_of_cells(loop)])))
+        before += [
+            Call.create(_procedure(table, "work_array"),
+                        [Reference(symbol), size.copy(), Reference(batch)])
+            for symbol, size in work]
+
+        # One batch after another, and the cells of a batch in parallel.
+        start, stop = loop.start_expr.copy(), loop.stop_expr.copy()
+        loop.start_expr.replace_with(Reference(first))
+        loop.stop_expr.replace_with(IntrinsicCall.create(
+            _MIN,
+            [BinaryOperation.create(
+                _SUB,
+                BinaryOperation.create(_ADD, Reference(first),
+                                       Reference(batch)),
+                _one()),
+             stop.copy()]))
+        parent, position = directive.parent, directive.position
+        parent.addchild(
+            Loop.create(first, start, stop, Reference(batch),
+                        [directive.detach()]), position)
+        return before
+
+    def _change_call(self, call, loop, table):
+        """
+        Makes a call use a version of the kernel without work arrays.
+
+        :param call: a kernel call.
+        :param loop: the loop over cells that contains the call.
+        :param table: the symbol table of the invoke.
+
+        :returns: the memory that the kernel needs: a pointer for each array, \
+                  and the number of elements for one cell.
+        :rtype: list[tuple[DataSymbol, Node]]
+
+        """
+        try:
+            kernel = _find_kernel(call)
+            if not _work_arrays(kernel):
+                return []
+            step = loop.step_expr
+            if not (isinstance(step, Literal) and step.value == "1"):
+                raise _Unsuitable("the step of the loop is not one")
+            self._number_of_cells(loop)
+        except _Unsuitable as err:
+            print(f"Work arrays of '{call.routine.name}' stay: {err}")
+            return []
+
+        # Kernels are shared by the invokes of a module, so an array is moved
+        # out of the kernel only if every call could provide it. That depends
+        # on the call, so the version is named after the arrays it lacks.
+        sizes = {}
+        for symbol in _work_arrays(kernel):
+            try:
+                sizes[symbol.name] = _size(symbol, kernel, call, loop, table)
+            except _Unsuitable as err:
+                print(f"Work array '{symbol.name}' of '{kernel.name}' stays: "
+                      f"{err}")
+        if not sizes:
+            return []
+        version = _kernel_version(kernel, list(sizes))
+
+        work = []
+        slot = BinaryOperation.create(
+            _ADD,
+            BinaryOperation.create(
+                _SUB, Reference(loop.variable),
+                Reference(_shared_symbol(
+                    table, "work_first",
+                    LFRicTypes("LFRicIntegerScalarDataType")()))),
+            _one())
+        for name, size in sizes.items():
+            symbol = _work_pointer(
+                kernel.symbol_table.lookup(name), table)
+            work.append((symbol, size))
+            call.addchild(ArrayReference.create(symbol, [":", slot.copy()]))
+        # The name of the routine is the first child of a call.
+        call.children[0].replace_with(Reference(version))
+        print(f"Moved out of '{kernel.name}': {', '.join(sizes)}")
+        return work
+
+    @staticmethod
+    def _number_of_cells(loop):
+        """
+        :param loop: a loop over cells, perhaps those of one colour.
+
+        :returns: the most cells that the loop can have.
+        :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+        """
+        stop = loop.stop_expr.copy()
+        outer = loop.ancestor(Loop)
+        if outer:
+            # The limit is an element of an array, for the current colour.
+            stop = _over_all(stop, outer.variable)
+        return BinaryOperation.create(
+            _ADD, BinaryOperation.create(_SUB, stop, loop.start_expr.copy()),
+            _one())
+
+
+# -----------------------------------------------------------------------------
+def _over_all(node, variable):
+    """
+    :param node: an expression.
+    :param variable: the variable of a loop.
+
+    :returns: the largest value that the expression has in the loop.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if that cannot be told.
+
+    """
+    def uses(tree):
+        return any(ref.symbol is variable for ref in tree.walk(Reference))
+
+    if not uses(node):
+        return node
+    # pylint: disable=unidiomatic-typecheck
+    if type(node) is not ArrayReference:
+        raise _Unsuitable(f"'{node.debug_string()}' differs between cells")
+    indices = []
+    for index in node.indices:
+        if isinstance(index, Reference) and index.symbol is variable:
+            indices.append(":")
+        elif uses(index):
+            raise _Unsuitable(f"'{node.debug_string()}' differs between cells")
+        else:
+            indices.append(index.copy())
+    return IntrinsicCall.create(
+        _MAXVAL, [ArrayReference.create(node.symbol, indices)])
+
+
+def _varies(node):
+    """
+    :param node: an expression from _in_invoke.
+
+    :returns: whether it stands for something that differs between cells.
+    :rtype: bool
+
+    """
+    return any(call.intrinsic is _MAXVAL for call in node.walk(IntrinsicCall))
+
+
+def _find_kernel(call):
+    """
+    :param call: a kernel call.
+
+    :returns: the kernel, which must be in the PSy-layer module.
+    :rtype: :py:class:`psyclone.psyir.nodes.Routine`
+
+    :raises _Unsuitable: if it is not known which routine is called.
+
+    """
+    try:
+        candidates = call.get_callees()
+    except (NotImplementedError, SymbolError) as err:
+        raise _Unsuitable(f"its source is not known ({err})") from err
+    if not any(_work_arrays(routine) for routine in candidates):
+        return candidates[0]
+    if len(candidates) > 1:
+        candidates = [routine for routine in candidates
+                      if _matches(call, routine)]
+    if len(candidates) != 1:
+        raise _Unsuitable("cannot tell which version of it is called")
+    return candidates[0]
+
+
+def _matches(call, routine):
+    """
+    :param call: a call to a generic kernel.
+    :param routine: one of the routines behind the generic name.
+
+    :returns: whether the arguments of the call have the precisions that the \
+              routine declares.
+    :rtype: bool
+
+    """
+    dummies = routine.symbol_table.argument_list
+    if len(dummies) != len(call.arguments):
+        return False
+    for dummy, actual in zip(dummies, call.arguments):
+        if not isinstance(actual, Reference):
+            continue
+        # PSyclone gets the type of some integer arguments wrong, so only real
+        # numbers are compared.
+        types = [_element_type(dummy), _element_type(actual.symbol)]
+        if all(given and given.intrinsic is ScalarType.Intrinsic.REAL
+               for given in types) and _kind(types[0]) != _kind(types[1]):
+            return False
+    return True
+
+
+# The kinds of constants_mod that a kernel may use under another name. LFRic
+# chooses them when it is compiled, so versions of a kernel for "real32" and
+# "real64" can only be told apart with these.
+_KIND_MACROS = {
+    "r_def": ("RDEF_PRECISION", "64"),
+    "r_solver": ("R_SOLVER_PRECISION", "32"),
+    "r_tran": ("R_TRAN_PRECISION", "64"),
+    "r_bl": ("R_BL_PRECISION", "64"),
+}
+
+_FIXED_KINDS = {"r_single": "real32", "r_double": "real64"}
+
+
+def _kind(datatype):
+    """
+    :param datatype: the type of a number.
+
+    :returns: its kind, in a form that can be compared.
+    :rtype: str
+
+    """
+    precision = datatype.precision
+    name = getattr(precision, "name", None) or \
+        getattr(getattr(precision, "symbol", None), "name", None) or \
+        str(precision)
+    name = name.lower()
+    if name in _FIXED_KINDS:
+        return _FIXED_KINDS[name]
+    if name in _KIND_MACROS:
+        macro, default = _KIND_MACROS[name]
+        return f"real{os.getenv(macro, default)}"
+    return name
+
+
+def _element_type(symbol):
+    """
+    :param symbol: a variable.
+
+    :returns: the type of the variable or of its elements, or None.
+    :rtype: Optional[:py:class:`ScalarType`]
+
+    """
+    datatype = getattr(symbol, "datatype", None)
+    if isinstance(datatype, UnsupportedFortranType):
+        datatype = datatype.partial_datatype
+    if isinstance(datatype, ArrayType):
+        datatype = datatype.elemental_type
+    return datatype if isinstance(datatype, ScalarType) else None
+
+
+# -----------------------------------------------------------------------------
+def _work_arrays(routine):
+    """
+    :param routine: a kernel.
+
+    :returns: its local arrays with a size that is known only at run time.
+    :rtype: list[:py:class:`DataSymbol`]
+
+    """
+    found = []
+    for symbol in routine.symbol_table.datasymbols:
+        if (not isinstance(symbol.interface, AutomaticInterface) or
+                symbol.is_constant or symbol.initial_value or
+                not isinstance(symbol.datatype, ArrayType)):
+            continue
+        if any(not _is_constant(ref.symbol)
+               for bounds in symbol.datatype.shape
+               for limit in _limits(bounds)
+               for ref in limit.walk(Reference)):
+            found.append(symbol)
+    return found
+
+
+def _limits(bounds):
+    """
+    :param bounds: one dimension of an array.
+
+    :returns: its lower and upper limits.
+    :rtype: tuple[Node]
+
+    """
+    if not isinstance(bounds, ArrayType.ArrayBounds):
+        return ()
+    return tuple(limit for limit in (bounds.lower, bounds.upper)
+                 if isinstance(limit, Node))
+
+
+def _is_constant(symbol):
+    """
+    :param symbol: a symbol in the declaration of an array.
+
+    :returns: whether its value is known when the kernel is compiled. Whatever \
+              a kernel imports is taken to be a parameter.
+    :rtype: bool
+
+    """
+    return (symbol.is_import or symbol.is_unresolved or
+            (isinstance(symbol, DataSymbol) and symbol.is_constant) or
+            isinstance(symbol, RoutineSymbol))
+
+
+def _size(symbol, kernel, call, loop, table):
+    """
+    :param symbol: a work array.
+    :param kernel: the kernel that declares it.
+    :param call: a call to the kernel.
+    :param loop: the loop over cells that contains the call.
+    :param table: the symbol table of the invoke.
+
+    :returns: the number of elements, in terms of the variables of the invoke.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if the array cannot be moved.
+
+    """
+    if not isinstance(_element_type(symbol), ScalarType) or \
+            _element_type(symbol).intrinsic not in (
+                ScalarType.Intrinsic.REAL, ScalarType.Intrinsic.INTEGER,
+                ScalarType.Intrinsic.BOOLEAN):
+        raise _Unsuitable("its type is not supported")
+    size = None
+    for bounds in symbol.datatype.shape:
+        limits = _limits(bounds)
+        if len(limits) != 2:
+            raise _Unsuitable("its shape is not known")
+        lower, upper = [
+            _in_invoke(limit, kernel, call, loop, table) for limit in limits]
+        if isinstance(lower, Literal) and lower.value == "1":
+            extent = upper
+        elif isinstance(lower, Literal) and lower.value == "0" and \
+                isinstance(upper, BinaryOperation) and \
+                upper.operator is _SUB and \
+                isinstance(upper.children[1], Literal) and \
+                upper.children[1].value == "1":
+            # 0:n-1 is by far the most common shape
+            extent = upper.children[0].copy()
+        else:
+            if _varies(lower):
+                raise _Unsuitable("its lower limit differs between cells")
+            extent = BinaryOperation.create(
+                _ADD, BinaryOperation.create(_SUB, upper, lower), _one())
+        size = extent if size is None else \
+            BinaryOperation.create(_MUL, size, extent)
+    return size
+
+
+def _in_invoke(node, kernel, call, loop, table):
+    """
+    Rewrites an expression from a kernel so that the invoke can evaluate it.
+
+    :param node: the expression.
+    :param kernel: the kernel.
+    :param call: a call to the kernel.
+    :param loop: the loop over cells that contains the call.
+    :param table: the symbol table of the invoke.
+
+    :returns: the new expression. If a part of it differs between cells, that \
+              part has the largest value for any cell.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if that is not possible.
+
+    """
+    # pylint: disable=unidiomatic-typecheck
+    if isinstance(node, Literal):
+        return Literal(node.value, _one().datatype) \
+            if node.datatype.intrinsic is ScalarType.Intrinsic.INTEGER \
+            else node.copy()
+
+    if isinstance(node, (BinaryOperation, UnaryOperation, IntrinsicCall)):
+        if isinstance(node, IntrinsicCall) and node.intrinsic.name not in (
+                "MAX", "MIN"):
+            raise _Unsuitable(f"its size depends on '{node.debug_string()}'")
+        parts = [_in_invoke(child, kernel, call, loop, table)
+                 for child in (node.arguments if isinstance(
+                     node, IntrinsicCall) else node.children)]
+        if isinstance(node, IntrinsicCall):
+            return IntrinsicCall.create(node.intrinsic, parts)
+        # The largest value of a - b is not that of a less that of b.
+        if isinstance(node, UnaryOperation) or \
+                node.operator not in (_ADD, _MUL):
+            if _varies(parts[-1]):
+                raise _Unsuitable(
+                    f"its size depends on '{node.debug_string()}'")
+        if isinstance(node, UnaryOperation):
+            return UnaryOperation.create(node.operator, parts[0])
+        return BinaryOperation.create(node.operator, *parts)
+
+    if type(node) is not Reference:
+        raise _Unsuitable(f"its size depends on '{node.debug_string()}'")
+
+    symbol = node.symbol
+    arguments = kernel.symbol_table.argument_list
+    if symbol in arguments:
+        actual = call.arguments[arguments.index(symbol)]
+        if actual.walk(StructureReference):
+            raise _Unsuitable(f"its size depends on '{actual.debug_string()}'")
+        actual = _over_all(actual.copy(), loop.variable)
+        outer = loop.ancestor(Loop)
+        return _over_all(actual, outer.variable) if outer else actual
+    if symbol.is_import:
+        return Reference(_import(symbol, table))
+    if isinstance(symbol, DataSymbol) and symbol.is_constant and \
+            symbol.initial_value:
+        return _in_invoke(symbol.initial_value, kernel, call, loop, table)
+    raise _Unsuitable(f"its size depends on '{symbol.name}'")
+
+
+# -----------------------------------------------------------------------------
+def _import(symbol, table):
+    """
+    :param symbol: a symbol that a kernel imports.
+    :param table: the symbol table of the invoke.
+
+    :returns: the same symbol for use in the invoke.
+    :rtype: :py:class:`psyclone.psyir.symbols.Symbol`
+
+    :raises _Unsuitable: if the name means something else there.
+
+    """
+    module = symbol.interface.container_symbol.name
+    found = table.lookup(symbol.name, otherwise=None)
+    if found:
+        if found.is_import and \
+                found.interface.container_symbol.name.lower() == \
+                module.lower():
+            return found
+        raise _Unsuitable(f"'{symbol.name}' has two meanings")
+    container = table.lookup(module, otherwise=None)
+    if not container:
+        container = ContainerSymbol(module)
+        table.add(container)
+    new = symbol.copy()
+    new.interface = ImportInterface(container,
+                                    orig_name=symbol.interface.orig_name)
+    table.add(new)
+    return new
+
+
+def _shared_symbol(table, name, datatype):
+    """
+    :param table: the symbol table of the invoke.
+    :param name: the name of a local variable.
+    :param datatype: its type.
+
+    :returns: the variable, which is created the first time.
+    :rtype: :py:class:`psyclone.psyir.symbols.DataSymbol`
+
+    """
+    return table.find_or_create_tag(
+        f"{_MODULE}:{name}", root_name=name, symbol_type=DataSymbol,
+        datatype=datatype)
+
+
+def _procedure(table, name, datatype=None):
+    """
+    :param table: the symbol table of the invoke.
+    :param name: a procedure in kernel_work_mod.
+    :param datatype: the type of its result, if it is a function.
+
+    :returns: the symbol of the procedure, which is imported if necessary.
+    :rtype: :py:class:`psyclone.psyir.symbols.RoutineSymbol`
+
+    """
+    module = table.find_or_create_tag(_MODULE, symbol_type=ContainerSymbol)
+    options = {"datatype": datatype} if datatype else {}
+    return table.find_or_create_tag(
+        f"{_MODULE}:{name}", root_name=name, symbol_type=RoutineSymbol,
+        interface=ImportInterface(module), **options)
+
+
+def _work_pointer(symbol, table):
+    """
+    :param symbol: a work array of a kernel.
+    :param table: the symbol table of the invoke.
+
+    :returns: a new pointer to memory for the array in every cell of a batch.
+    :rtype: :py:class:`psyclone.psyir.symbols.DataSymbol`
+
+    """
+    element = _element_type(symbol)
+    precision = element.precision
+    kind = getattr(precision, "symbol", precision)
+    if isinstance(kind, DataSymbol) and kind.is_import:
+        kind = _import(kind, table)
+        element = ScalarType(
+            element.intrinsic,
+            Reference(kind) if isinstance(precision, Reference) else kind)
+    name = table.next_available_name(f"{symbol.name}_work")
+    # The writer knows how to put the type of a number into words.
+    text = FortranWriter().gen_vardecl(DataSymbol("x", element))
+    text = text.split("::", maxsplit=1)[0].strip()
+    pointer = DataSymbol(name, UnsupportedFortranType(
+        f"{text}, pointer, contiguous :: {name}(:,:)",
+        partial_datatype=ArrayType(
+            element, [ArrayType.Extent.DEFERRED, ArrayType.Extent.DEFERRED])))
+    table.add(pointer)
+    return pointer
+
+
+def _kernel_version(kernel, names):
+    """
+    :param kernel: a kernel in the PSy-layer module.
+    :param names: the work arrays that it should get as arguments.
+
+    :returns: the version of the kernel that does, which is created the first \
+              time it is asked for.
+    :rtype: :py:class:`psyclone.psyir.symbols.RoutineSymbol`
+
+    """
+    module = kernel.ancestor(Container)
+    root = f"{kernel.name}_work"
+    number = len(kernel.symbol_table.argument_list)
+    for routine in module.walk(Routine):
+        if (routine.name.startswith(root) and names ==
+                [arg.name for arg in
+                 routine.symbol_table.argument_list[number:]]):
+            return routine.symbol
+
+    version = kernel.copy()
+    version.name = module.symbol_table.next_available_name(root)
+    for name in names:
+        symbol = version.symbol_table.lookup(name)
+        symbol.interface = ArgumentInterface(
+            ArgumentInterface.Access.READWRITE)
+        version.symbol_table.append_argument(symbol)
+    module.addchild(version)
+    version.symbol.is_pure = kernel.symbol.is_pure
+    return version.symbol
+
+
+# -----------------------------------------------------------------------------
+class WorkArrayTrans(Transformation):
+    """
+    Marks a loop nest so that the work arrays of its kernels are moved out of
+    it. Apply it to the outermost loop or directive of the nest, before
+    DeviceDataTrans.
+    """
+
+    def __str__(self):
+        return "Move the work arrays of kernels out of a loop nest"
+
+    def validate(self, node, options=None, **kwargs):
+        """
+        :param node: the loop nest.
+        :param options: not used.
+
+        :raises TransformationError: if it is not an outermost loop nest.
+
+        """
+        if not isinstance(node.parent, Routine):
+            raise TransformationError(
+                "WorkArrayTrans must be given the outermost node of a loop "
+                "nest")
+        if not node.walk(DoConcurrentDirective):
+            raise TransformationError(
+                "WorkArrayTrans needs a 'do concurrent' loop")
+
+    def apply(self, node, options=None, **kwargs):
+        """
+        :param node: the loop nest.
+        :param options: not used.
+        """
+        self.validate(node, options, **kwargs)
+        parent, position = node.parent, node.position
+        parent.addchild(WorkArrayNode(children=[node.detach()]), position)

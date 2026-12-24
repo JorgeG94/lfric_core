@@ -14,9 +14,11 @@ script. The script does not install anything.
 ## `data`: copies between the CPU and the GPU
 
 A small program that checks `device_data_mod`, the module that keeps copies of
-LFRic's arrays on the GPU. It needs one GPU and `nvfortran`, and takes seconds,
-so run it first. The two copies of each array are given different values, so a
-copy that does not happen, or that should not have, is noticed.
+LFRic's arrays on the GPU, and the memory that `kernel_work_mod` gives to
+kernels (see "Work arrays of kernels"). It needs one GPU and `nvfortran`, and
+takes seconds, so run it first. The two copies of each array are given
+different values, so a copy that does not happen, or that should not have, is
+noticed.
 
 ## `halo`: exchange a field from GPU memory
 
@@ -153,7 +155,7 @@ Other values:
 `acc` (OpenACC) and `omp` (OpenMP offload) use the same script. The application
 needs an `optimisation/gpu/psykal/global.py`; see the one in
 `applications/simple_diffusion`. The work is done in
-`infrastructure/build/psyclone/gpu_offload.py` and `do_concurrent.py`.
+`infrastructure/build/psyclone/gpu_offload.py` and the modules it imports.
 
 Limits at present:
 
@@ -162,6 +164,7 @@ Limits at present:
   after. This is done for lfric_core and not yet for lfric_apps.
 - Sums over a field (inner products, for example) are done on the CPU, which
   copies the field back.
+- `acc` and `omp` do not move work arrays (see below).
 - A kernel that calls other routines, or that PSyclone cannot analyse, stays on
   the CPU, where it uses OpenMP threads.
 
@@ -181,6 +184,24 @@ right one, and until then the CPU copy is. There are no flags to keep up to date
 - The halo exchange gives YAXT the GPU address of the field. This needs a
   GPU-aware MPI, and `XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed`
   to pack the messages on the GPU.
+
+## Work arrays of kernels
+
+Many kernels have a local array with one value per level. The number of levels
+is known only at run time, so on a GPU nvfortran makes every column allocate
+such an array while the loop runs. That is slow, and the heap it uses (8 MB) is
+too small: `simple_diffusion` stopped with "DEVICE FORTRAN AUTO ALLOCATION
+FAILED" on C96 with 70 levels.
+
+`infrastructure/build/psyclone/work_arrays.py` moves these arrays out of the
+loop without a change to the kernels' source. PSyclone gives the kernel a copy
+in which they are arguments, and each column gets its own part of memory that
+`infrastructure/source/utilities/kernel_work_mod.F90` allocates once. Loops that
+would need too much memory work on one batch of columns after another. The limit
+is 512 MB for each rank; set `LFRIC_GPU_WORK_MB` to change it.
+
+The build log lists the arrays that were moved ("Moved out of") and those that
+were not ("Work array", with the reason).
 
 ## Without a GPU
 

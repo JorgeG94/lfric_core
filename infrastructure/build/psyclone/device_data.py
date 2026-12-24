@@ -82,9 +82,11 @@ class DeviceDataNode(RegionDirective):
         before = [self._call(*item) for item in before]
         after = [self._call(*item) for item in after]
         self.detach()
-        for offset, node in enumerate(before + nest + after):
+        # WorkArrayTrans may have put calls in front of the loop nest. They
+        # come first, because they can create arrays that the nest uses.
+        for offset, node in enumerate(nest[:-1] + before + nest[-1:] + after):
             parent.addchild(node, position + offset)
-        return nest[0]
+        return nest[-1]
 
     def _fields(self):
         """

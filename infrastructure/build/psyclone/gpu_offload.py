@@ -80,7 +80,9 @@ except ImportError:
     from psyclone.domain.common.transformations import KernelModuleInlineTrans
 
 from device_data import DeviceDataTrans
-from do_concurrent import DoConcurrentTrans, MarkKernelPureTrans
+from do_concurrent import (
+    DoConcurrentDirective, DoConcurrentTrans, MarkKernelPureTrans)
+from work_arrays import WorkArrayTrans
 
 OFFLOAD_DIRECTIVES = os.getenv("LFRIC_OFFLOAD_DIRECTIVES", "none")
 
@@ -284,6 +286,11 @@ def trans(psyir):
                 continue
             cpu_region_trans.apply(loop)
             cpu_loop_trans.apply(loop, options={"reprod": True})
+
+        work_trans = WorkArrayTrans()
+        for node in subroutine.children[:]:
+            if node.walk(DoConcurrentDirective):
+                work_trans.apply(node)
 
         if move_data:
             data_trans = DeviceDataTrans()

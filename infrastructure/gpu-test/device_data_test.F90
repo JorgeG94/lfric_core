@@ -6,12 +6,15 @@
 !> @brief Checks that device_data_mod moves data between the CPU and a GPU.
 !> @details The two copies of an array are given different values, so a copy
 !>          that does not happen, or that should not have, is noticed.
+!>          The work arrays of kernel_work_mod are checked as well. Run it with
+!>          LFRIC_GPU_WORK_MB=1, so that the loop that uses them is split.
 program device_data_test
 
   use, intrinsic :: iso_fortran_env, only: int32, real64
   use device_data_mod, only: device_array, device_create, device_use, &
                              device_done, device_release, device_to_host, &
                              host_to_device, device_is_mapped, device_min_max
+  use kernel_work_mod, only: work_count, work_batch_size, work_array
 
   implicit none
 
@@ -66,6 +69,8 @@ program device_data_test
   call check( 'an array is not mapped once released', &
               .not. device_is_mapped(device_array(field)) )
 
+  call work_loop()
+
   if (failures > 0) error stop 'device_data_test: FAIL'
   write(*, '(A)') 'device_data_test: PASS'
 
@@ -100,6 +105,61 @@ contains
       x(m(k)) = 2.0_real64 * y(k)
     end do
   end subroutine kernel
+
+  !> A loop with two work arrays in each cell, in the form that PSyclone writes.
+  subroutine work_loop()
+    integer(int32), parameter :: ncells = 5000, nlayers = 70
+    real(real64), allocatable, target :: field(:,:)
+    real(real64),   pointer             :: x(:,:)
+    real(real64),   pointer, contiguous :: a(:,:)
+    integer(int32), pointer, contiguous :: b(:,:)
+    integer(int32) :: cell, first, batch, k
+    allocate(field(nlayers, ncells))
+    field(:,:) = 0.0_real64
+    x => field
+    call work_count(a, nlayers)
+    call work_count(b, nlayers + 1)
+    batch = work_batch_size(ncells)
+    call work_array(a, nlayers, batch)
+    call work_array(b, nlayers + 1, batch)
+    call check( 'a long loop is split into batches', &
+                batch > 1 .and. batch < ncells )
+    call device_use(device_array(x))
+    call device_use(device_array(a))
+    call device_use(device_array(b))
+    do first = 1, ncells, batch
+      do concurrent (cell = first:min(first + batch - 1, ncells))
+        call work_kernel(nlayers, cell, x(:, cell), a(:, cell - first + 1), &
+                         b(:, cell - first + 1))
+      end do
+    end do
+    call device_done()
+    call device_to_host(device_array(x))
+    call check( 'each cell has its own work arrays', &
+                all([((field(k, cell) == real(cell * nlayers + 2 * k + 1, &
+                                              real64), &
+                       k = 1, nlayers), cell = 1, ncells)]) )
+    call device_release(device_array(x))
+  end subroutine work_loop
+
+  !> Fills its work arrays in one loop and uses them in another.
+  pure subroutine work_kernel(n, cell, x, a, b)
+    !$acc routine seq
+    integer(int32), intent(in)    :: n, cell
+    real(real64),   intent(inout) :: x(n)
+    real(real64),   intent(inout) :: a(n)
+    integer(int32), intent(inout) :: b(0:n)
+    integer(int32) :: k
+    do k = 0, n
+      b(k) = cell * n + k
+    end do
+    do k = 1, n
+      a(k) = real(k + 1, real64)
+    end do
+    do k = 1, n
+      x(k) = a(k) + real(b(k), real64)
+    end do
+  end subroutine work_kernel
 
   subroutine check(what, passed)
     character(*), intent(in) :: what
