@@ -64,11 +64,13 @@ from psyclone.domain.lfric import LFRicConstants
 from psyclone.domain.lfric.lfric_builtins import LFRicBuiltIn
 from psyclone.domain.lfric.transformations import (
     LFRicRedundantComputationTrans)
-from psyclone.psyir.nodes import Call, Directive, IntrinsicCall, Loop, Routine
+from psyclone.psyGen import CodedKern
+from psyclone.psyir.nodes import (
+    CodeBlock, Container, Directive, IntrinsicCall, Loop, Routine)
 from psyclone.psyir.transformations import (
-    ACCKernelsTrans, ACCLoopTrans, InlineTrans, Matmul2CodeTrans,
-    OMPDeclareTargetTrans, OMPParallelTrans, OMPTargetTrans,
-    TransformationError)
+    ACCKernelsTrans, ACCLoopTrans, DotProduct2CodeTrans, InlineTrans,
+    Matmul2CodeTrans, OMPDeclareTargetTrans, OMPParallelTrans,
+    OMPTargetTrans, TransformationError)
 from psyclone.transformations import (
     ACCParallelTrans, ACCRoutineTrans, LFRicColourTrans, LFRicOMPLoopTrans,
     OMPLoopTrans)
@@ -82,12 +84,34 @@ except ImportError:
 from device_data import DeviceDataTrans
 from do_concurrent import (
     DoConcurrentDirective, DoConcurrentTrans, MarkKernelPureTrans)
+from kernel_callees import KernelCalleesTrans, import_neighbours
+from kernel_pointers import RemovePointersTrans
 from work_arrays import WorkArrayTrans
 
 OFFLOAD_DIRECTIVES = os.getenv("LFRIC_OFFLOAD_DIRECTIVES", "none")
 
 # Read by PSyclone: modules whose contents it needs to know.
 RESOLVE_IMPORTS = ["constants_mod"]
+
+
+# -----------------------------------------------------------------------------
+def _routine_options(node):
+    """
+    PSyclone keeps statements that it does not know as text, and refuses to put
+    them on a GPU. "exit" and "cycle" are harmless.
+
+    :param node: a kernel or routine.
+
+    :returns: the options for the transformation that marks it for the GPU.
+    :rtype: dict[str, bool]
+
+    """
+    routines = [node] if isinstance(node, Routine) else node.get_callees()
+    return {"force": all(
+        line.strip().split()[0].lower() in ("exit", "cycle")
+        for routine in routines
+        for block in routine.walk(CodeBlock)
+        for line in block.get_fortran_lines())}
 
 
 # -----------------------------------------------------------------------------
@@ -101,7 +125,11 @@ class _OpenACC:
 
     def prepare_kernel(self, kern):
         """ Makes a kernel callable on the GPU. """
-        self._routine.apply(kern)
+        self._routine.apply(kern, **_routine_options(kern))
+
+    def prepare_routine(self, routine):
+        """ Makes a routine that a kernel calls callable on the GPU. """
+        self._routine.apply(routine, **_routine_options(routine))
 
     def cell_loop(self, loop):
         """ Offloads a loop over cells. """
@@ -128,7 +156,11 @@ class _OpenMP:
         try:
             self._inline.apply(kern)
         except TransformationError:
-            self._routine.apply(kern)
+            self._routine.apply(kern, **_routine_options(kern))
+
+    def prepare_routine(self, routine):
+        """ Makes a routine that a kernel calls callable on the GPU. """
+        self._routine.apply(routine, **_routine_options(routine))
 
     def cell_loop(self, loop):
         """ Offloads a loop over cells. """
@@ -155,8 +187,14 @@ class _DoConcurrent:
     def prepare_kernel(self, kern):
         """ Makes a kernel pure and callable on the GPU. """
         self._pure.validate(kern)
-        self._routine.apply(kern)
+        self._routine.apply(kern, **_routine_options(kern))
         self._pure.apply(kern)
+
+    def prepare_routine(self, routine):
+        """ Makes a routine that a kernel calls pure and callable. """
+        self._pure.validate_routine(routine)
+        self._routine.apply(routine, **_routine_options(routine))
+        routine.symbol.is_pure = True
 
     def cell_loop(self, loop):
         """ Offloads a loop over cells. """
@@ -179,20 +217,20 @@ _SETTINGS = {
 
 
 # -----------------------------------------------------------------------------
-def _replace_matmuls(kern):
+def _replace_intrinsics(routine):
     """
-    Replaces MATMUL with loops, because nvfortran does not provide every
-    version of it on the GPU.
+    Replaces MATMUL and DOT_PRODUCT with loops, because nvfortran does not
+    provide every version of them on the GPU.
 
-    :param kern: the kernel to change.
+    :param routine: the routine to change.
 
     """
-    matrans = Matmul2CodeTrans()
-    for routine in kern.get_callees():
-        for call in routine.walk(Call):
-            if (isinstance(call, IntrinsicCall) and
-                    call.intrinsic == IntrinsicCall.Intrinsic.MATMUL):
-                matrans.apply(call)
+    replacements = {
+        IntrinsicCall.Intrinsic.MATMUL: Matmul2CodeTrans(),
+        IntrinsicCall.Intrinsic.DOT_PRODUCT: DotProduct2CodeTrans()}
+    for call in routine.walk(IntrinsicCall):
+        if call.intrinsic in replacements:
+            replacements[call.intrinsic].apply(call)
 
 
 def _colour_and_set_halos(subroutine):
@@ -217,10 +255,61 @@ def _colour_and_set_halos(subroutine):
             ctrans.apply(loop)
 
 
-def _prepare_kernels(subroutine, backend):
+def _simplify(routine):
+    """
+    Replaces what a GPU, or a pure procedure, does not support.
+
+    :param routine: the routine to change.
+
+    """
+    RemovePointersTrans().apply(routine)
+    _replace_intrinsics(routine)
+
+
+class _ModuleState:
+    """
+    What a PSy-layer module contains before a kernel is prepared for the GPU.
+    A kernel that turns out to need the CPU must be used from its own module
+    again, without any half prepared copies.
+    """
+    # pylint: disable=protected-access
+
+    def __init__(self, kern, callees_trans):
+        """
+        :param kern: the kernel.
+        :param callees_trans: prepares the routines that kernels call.
+        """
+        self._module = kern.ancestor(Container)
+        self._routines = self._module.walk(Routine)
+        self._symbols = [
+            (table, table._symbols.copy()) for table in
+            [self._module.symbol_table] +
+            [routine.symbol_table for routine in self._routines]]
+        self._kernels = [
+            (other, other.routine and other.routine.copy(), other._schedules)
+            for other in self._module.walk(CodedKern)
+            if other.name == kern.name]
+        self._callees_trans = callees_trans
+        self._copied = callees_trans.copied.copy()
+
+    def restore(self):
+        """ Removes everything that was added since. """
+        for routine in self._module.walk(Routine):
+            if not any(routine is known for known in self._routines):
+                routine.detach()
+        for table, symbols in self._symbols:
+            table._symbols = symbols
+        for kern, routine, schedules in self._kernels:
+            kern.routine = routine
+            kern._schedules = schedules
+        self._callees_trans.copied = self._copied
+
+
+def _prepare_kernels(subroutine, backend, callees_trans):
     """
     :param subroutine: the invoke whose kernels should run on the GPU.
     :param backend: how to write the loops.
+    :param callees_trans: prepares the routines that kernels call.
 
     :returns: the names of the kernels that have to stay on the CPU.
     :rtype: set[str]
@@ -234,12 +323,19 @@ def _prepare_kernels(subroutine, backend):
                 continue
             # Inlining replaces the kernel, so take its name first.
             name = kern.name.lower()
+            before = _ModuleState(kern, callees_trans)
             try:
+                if not kern.module_inline:
+                    for routine in kern.get_callees():
+                        import_neighbours(routine)
                 mod_inline_trans.apply(kern)
-                _replace_matmuls(kern)
+                for routine in kern.get_callees():
+                    callees_trans.apply(routine)
+                    _simplify(routine)
                 backend.prepare_kernel(kern)
                 print(f"GPU kernel: {name}")
             except TransformationError as err:
+                before.restore()
                 on_cpu.add(name)
                 print(f"CPU kernel: {name} because: {err.value}")
     return on_cpu
@@ -259,13 +355,19 @@ def trans(psyir):
         sys.exit(-1)
     backend_class, move_data = _SETTINGS[OFFLOAD_DIRECTIVES]
     backend = backend_class()
+
+    def prepare_routine(routine):
+        _simplify(routine)
+        backend.prepare_routine(routine)
+
+    callees_trans = KernelCalleesTrans(prepare_routine)
     cpu_region_trans = OMPParallelTrans()
     cpu_loop_trans = LFRicOMPLoopTrans()
 
     for subroutine in psyir.walk(Routine):
         print(f"Invoke '{subroutine.name}'")
         _colour_and_set_halos(subroutine)
-        on_cpu = _prepare_kernels(subroutine, backend)
+        on_cpu = _prepare_kernels(subroutine, backend, callees_trans)
 
         for loop in subroutine.walk(Loop):
             if loop.loop_type in ("colours", "null"):

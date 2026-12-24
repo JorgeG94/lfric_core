@@ -28,6 +28,9 @@ small, a long loop is cut into batches of columns:
       end do
     end do
 
+A routine that a kernel calls may have such arrays too. They are first moved
+from there to the kernel, and then out of the loop with the kernel's own.
+
 An array stays where it is, and a message says so, if its size cannot be worked
 out before the loop. The source of the kernel is not changed.
 
@@ -49,8 +52,10 @@ from psyclone.psyir.nodes import (
     Reference,
     RegionDirective,
     Routine,
+    Schedule,
     StructureReference,
     UnaryOperation,
+    WhileLoop,
 )
 from psyclone.psyir.symbols import (
     ArgumentInterface,
@@ -68,7 +73,7 @@ from psyclone.psyGen import Transformation
 from psyclone.psyir.backend.fortran import FortranWriter
 from psyclone.psyir.transformations import TransformationError
 
-from do_concurrent import DoConcurrentDirective
+from do_concurrent import DoConcurrentDirective, only_read
 
 _MODULE = "kernel_work_mod"
 
@@ -77,6 +82,7 @@ _SUB = BinaryOperation.Operator.SUB
 _MUL = BinaryOperation.Operator.MUL
 _DIV = BinaryOperation.Operator.DIV
 _MIN = IntrinsicCall.Intrinsic.MIN
+_MAX = IntrinsicCall.Intrinsic.MAX
 _MAXVAL = IntrinsicCall.Intrinsic.MAXVAL
 
 
@@ -224,8 +230,7 @@ class WorkArrayNode(RegionDirective):
                 kernel.symbol_table.lookup(name), table)
             work.append((symbol, size))
             call.addchild(ArrayReference.create(symbol, [":", slot.copy()]))
-        # The name of the routine is the first child of a call.
-        call.children[0].replace_with(Reference(version))
+        call.routine.symbol = version
         print(f"Moved out of '{kernel.name}': {', '.join(sizes)}")
         return work
 
@@ -254,7 +259,7 @@ def _over_all(node, variable):
     :param node: an expression.
     :param variable: the variable of a loop.
 
-    :returns: the largest value that the expression has in the loop.
+    :returns: a value that the expression does not exceed in the loop.
     :rtype: :py:class:`psyclone.psyir.nodes.Node`
 
     :raises _Unsuitable: if that cannot be told.
@@ -270,12 +275,7 @@ def _over_all(node, variable):
         raise _Unsuitable(f"'{node.debug_string()}' differs between cells")
     indices = []
     for index in node.indices:
-        if isinstance(index, Reference) and index.symbol is variable:
-            indices.append(":")
-        elif uses(index):
-            raise _Unsuitable(f"'{node.debug_string()}' differs between cells")
-        else:
-            indices.append(index.copy())
+        indices.append(":" if uses(index) else index.copy())
     return IntrinsicCall.create(
         _MAXVAL, [ArrayReference.create(node.symbol, indices)])
 
@@ -305,6 +305,8 @@ def _find_kernel(call):
         candidates = call.get_callees()
     except (NotImplementedError, SymbolError) as err:
         raise _Unsuitable(f"its source is not known ({err})") from err
+    for routine in candidates:
+        _take_from_callees(routine)
     if not any(_work_arrays(routine) for routine in candidates):
         return candidates[0]
     if len(candidates) > 1:
@@ -391,6 +393,180 @@ def _element_type(symbol):
 
 
 # -----------------------------------------------------------------------------
+def _take_from_callees(routine):
+    """
+    Moves work arrays from the routines that a routine calls to the routine
+    itself. Calls that need the same array share one, as only one of them runs
+    at a time.
+
+    :param routine: a routine in the PSy-layer module.
+
+    """
+    module = routine.ancestor(Container)
+    shared = {}
+    for call in routine.walk(Call):
+        if isinstance(call, IntrinsicCall):
+            continue
+        try:
+            callee = _find_kernel(call)
+        except _Unsuitable as err:
+            print(f"Work arrays of '{call.routine.name}' stay: {err}")
+            continue
+        if callee is routine or callee.ancestor(Container) is not module:
+            continue
+        sizes = {}
+        for symbol in _work_arrays(callee):
+            try:
+                if callee.return_symbol:
+                    raise _Unsuitable("it belongs to a function")
+                sizes[symbol.name] = _number_of_elements(
+                    symbol,
+                    # pylint: disable=cell-var-from-loop
+                    lambda limit: _in_caller(limit, callee, call, routine))
+            except _Unsuitable as err:
+                print(f"Work array '{symbol.name}' of '{callee.name}' stays: "
+                      f"{err}")
+        if not sizes:
+            continue
+        version = _kernel_version(callee, list(sizes))
+        for name, size in sizes.items():
+            key = (callee.name, name, size.debug_string())
+            if key not in shared:
+                element = _element_type(callee.symbol_table.lookup(name))
+                shared[key] = routine.symbol_table.new_symbol(
+                    name, symbol_type=DataSymbol,
+                    datatype=ArrayType(
+                        _local_type(element, routine), [size.copy()]))
+            call.addchild(Reference(shared[key]))
+        call.routine.symbol = version
+
+
+def _local_type(element, routine):
+    """
+    :param element: the type of an array's elements in one routine.
+    :param routine: another routine.
+
+    :returns: the same type for use in the other routine.
+    :rtype: :py:class:`psyclone.psyir.symbols.ScalarType`
+
+    """
+    precision = element.precision
+    kind = getattr(precision, "symbol", precision)
+    if not isinstance(kind, DataSymbol) or not kind.is_import:
+        return element
+    kind = _import(kind, routine.symbol_table)
+    return ScalarType(
+        element.intrinsic,
+        Reference(kind) if isinstance(precision, Reference) else kind)
+
+
+def _assignments_before(reference):
+    """
+    :param reference: a use of a local variable.
+
+    :returns: the assignments that may have given the variable its value.
+    :rtype: list[:py:class:`psyclone.psyir.nodes.Assignment`]
+
+    """
+    def inside(node):
+        return [assignment for assignment in node.walk(Assignment)
+                if assignment.lhs.symbol is reference.symbol]
+
+    found = []
+    cursor = reference
+    while not isinstance(cursor, Routine):
+        if isinstance(cursor.parent, Schedule):
+            for statement in reversed(cursor.parent[:cursor.position]):
+                found += inside(statement)
+                if isinstance(statement, Assignment) and inside(statement):
+                    return found
+        cursor = cursor.parent
+        if isinstance(cursor, (Loop, WhileLoop)):
+            # It may come from an earlier iteration.
+            found += [assignment for assignment in inside(cursor)
+                      if not any(assignment is known for known in found)]
+    return found
+
+
+def _limit(node, routine, which, seen=()):
+    """
+    Finds a value that an expression does not exceed (or is not less than),
+    whenever a routine evaluates it.
+
+    :param node: an integer expression in the routine.
+    :param routine: the routine.
+    :param which: _MAX for the largest value, or _MIN for the smallest.
+    :param seen: the variables that led to this expression.
+
+    :returns: the value, in terms of what the routine is given.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if it cannot be told.
+
+    """
+    def is_given(ref):
+        symbol = ref.symbol
+        return isinstance(symbol, DataSymbol) and (
+            symbol.is_constant or symbol.is_import or
+            (symbol.is_argument and
+             symbol.interface.access is ArgumentInterface.Access.READ))
+
+    if all(is_given(ref) for ref in node.walk(Reference)):
+        return node.copy()
+
+    other = _MIN if which is _MAX else _MAX
+    if isinstance(node, BinaryOperation) and node.operator in (_ADD, _SUB):
+        return BinaryOperation.create(
+            node.operator,
+            _limit(node.children[0], routine, which, seen),
+            _limit(node.children[1], routine,
+                   which if node.operator is _ADD else other, seen))
+    if isinstance(node, IntrinsicCall) and node.intrinsic in (_MIN, _MAX):
+        return IntrinsicCall.create(
+            node.intrinsic, [_limit(argument, routine, which, seen)
+                             for argument in node.arguments])
+
+    # pylint: disable=unidiomatic-typecheck
+    if type(node) is Reference and not node.symbol.is_argument and \
+            node.symbol not in seen and \
+            not any(loop.variable is node.symbol
+                    for loop in routine.walk(Loop)) and \
+            not any(ref.symbol is node.symbol and
+                    isinstance(ref.parent, Call) and
+                    not isinstance(ref.parent, IntrinsicCall) and
+                    not only_read(ref) for ref in routine.walk(Reference)):
+        values = [_limit(assignment.rhs, routine, which, (*seen, node.symbol))
+                  for assignment in _assignments_before(node)]
+        if values:
+            return values[0] if len(values) == 1 else \
+                IntrinsicCall.create(which, values)
+    raise _Unsuitable(f"its size depends on '{node.debug_string()}', which "
+                      f"'{routine.name}' computes")
+
+
+def _in_caller(node, callee, call, routine):
+    """
+    Rewrites an expression from a routine so that its caller can evaluate it
+    before it does anything else.
+
+    :param node: the expression.
+    :param callee: the routine that contains it.
+    :param call: a call to the routine.
+    :param routine: the caller.
+
+    :returns: the new expression.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if that is not possible.
+
+    """
+    def convert(symbol):
+        arguments = callee.symbol_table.argument_list
+        return _limit(call.arguments[arguments.index(symbol)], routine, _MAX)
+
+    return _convert(node, callee, convert, routine.symbol_table)
+
+
 def _work_arrays(routine):
     """
     :param routine: a kernel.
@@ -460,13 +636,27 @@ def _size(symbol, kernel, call, loop, table):
                 ScalarType.Intrinsic.REAL, ScalarType.Intrinsic.INTEGER,
                 ScalarType.Intrinsic.BOOLEAN):
         raise _Unsuitable("its type is not supported")
+    return _number_of_elements(
+        symbol, lambda limit: _in_invoke(limit, kernel, call, loop, table))
+
+
+def _number_of_elements(symbol, convert):
+    """
+    :param symbol: an array.
+    :param convert: a function that rewrites a limit for use somewhere else.
+
+    :returns: the number of elements, in terms of what convert returns.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if it cannot be told.
+
+    """
     size = None
     for bounds in symbol.datatype.shape:
         limits = _limits(bounds)
         if len(limits) != 2:
             raise _Unsuitable("its shape is not known")
-        lower, upper = [
-            _in_invoke(limit, kernel, call, loop, table) for limit in limits]
+        lower, upper = [convert(limit) for limit in limits]
         if isinstance(lower, Literal) and lower.value == "1":
             extent = upper
         elif isinstance(lower, Literal) and lower.value == "0" and \
@@ -503,6 +693,37 @@ def _in_invoke(node, kernel, call, loop, table):
     :raises _Unsuitable: if that is not possible.
 
     """
+    def convert(symbol):
+        arguments = kernel.symbol_table.argument_list
+        actual = call.arguments[arguments.index(symbol)]
+        if actual.walk(StructureReference):
+            raise _Unsuitable(f"its size depends on '{actual.debug_string()}'")
+        actual = _over_all(actual.copy(), loop.variable)
+        outer = loop.ancestor(Loop)
+        return _over_all(actual, outer.variable) if outer else actual
+
+    return _convert(node, kernel, convert, table)
+
+
+def _convert(node, routine, convert_argument, table):
+    """
+    Rewrites an expression from a routine for use in another one.
+
+    :param node: the expression.
+    :param routine: the routine that contains it.
+    :param convert_argument: a function that returns the new expression for an \
+        argument of the routine.
+    :param table: the symbol table of the other routine.
+
+    :returns: the new expression.
+    :rtype: :py:class:`psyclone.psyir.nodes.Node`
+
+    :raises _Unsuitable: if that is not possible.
+
+    """
+    def convert(child):
+        return _convert(child, routine, convert_argument, table)
+
     # pylint: disable=unidiomatic-typecheck
     if isinstance(node, Literal):
         return Literal(node.value, _one().datatype) \
@@ -513,9 +734,9 @@ def _in_invoke(node, kernel, call, loop, table):
         if isinstance(node, IntrinsicCall) and node.intrinsic.name not in (
                 "MAX", "MIN"):
             raise _Unsuitable(f"its size depends on '{node.debug_string()}'")
-        parts = [_in_invoke(child, kernel, call, loop, table)
-                 for child in (node.arguments if isinstance(
-                     node, IntrinsicCall) else node.children)]
+        parts = [convert(child) for child in (
+            node.arguments if isinstance(node, IntrinsicCall)
+            else node.children)]
         if isinstance(node, IntrinsicCall):
             return IntrinsicCall.create(node.intrinsic, parts)
         # The largest value of a - b is not that of a less that of b.
@@ -532,19 +753,13 @@ def _in_invoke(node, kernel, call, loop, table):
         raise _Unsuitable(f"its size depends on '{node.debug_string()}'")
 
     symbol = node.symbol
-    arguments = kernel.symbol_table.argument_list
-    if symbol in arguments:
-        actual = call.arguments[arguments.index(symbol)]
-        if actual.walk(StructureReference):
-            raise _Unsuitable(f"its size depends on '{actual.debug_string()}'")
-        actual = _over_all(actual.copy(), loop.variable)
-        outer = loop.ancestor(Loop)
-        return _over_all(actual, outer.variable) if outer else actual
+    if symbol in routine.symbol_table.argument_list:
+        return convert_argument(symbol)
     if symbol.is_import:
         return Reference(_import(symbol, table))
     if isinstance(symbol, DataSymbol) and symbol.is_constant and \
             symbol.initial_value:
-        return _in_invoke(symbol.initial_value, kernel, call, loop, table)
+        return convert(symbol.initial_value)
     raise _Unsuitable(f"its size depends on '{symbol.name}'")
 
 

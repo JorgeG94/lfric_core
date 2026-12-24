@@ -231,6 +231,28 @@ class DoConcurrentTrans(ParallelLoopTrans):
 
 
 # -----------------------------------------------------------------------------
+def only_read(node):
+    """
+    PSyclone takes every argument of a call to be written.
+
+    :param node: a reference to a variable.
+
+    :returns: whether it is an argument of a call that only reads it.
+    :rtype: bool
+
+    """
+    call = node.parent
+    if not isinstance(call, Call) or isinstance(call, IntrinsicCall) or \
+            node is call.routine:
+        return False
+    index = [arg is node for arg in call.arguments].index(True)
+    if call.argument_names[index]:
+        return False
+    return all(
+        routine.symbol_table.argument_list[index].interface.access is
+        ArgumentInterface.Access.READ for routine in call.get_callees())
+
+
 class MarkKernelPureTrans:
     """
     Declares a kernel subroutine "pure", after checking that it qualifies.
@@ -252,7 +274,7 @@ class MarkKernelPureTrans:
                 raise TransformationError(
                     f"Kernel '{kern.name}' has not been copied into the "
                     f"PSy-layer module")
-            self._check(routine)
+            self.validate_routine(routine)
 
     def apply(self, kern):
         """
@@ -263,7 +285,7 @@ class MarkKernelPureTrans:
             routine.symbol.is_pure = True
 
     @staticmethod
-    def _check(routine):
+    def validate_routine(routine):
         """
         :param routine: the kernel subroutine to check.
 
@@ -304,6 +326,8 @@ class MarkKernelPureTrans:
         for signature, accesses in routine.reference_accesses().items():
             if not accesses.is_written():
                 continue
-            if any(access.node.symbol not in own for access in accesses
+            if any(access.node.symbol not in own and
+                   not only_read(access.node)
+                   for access in accesses.all_write_accesses
                    if isinstance(access.node, Reference)):
                 refuse(f"it writes to '{signature}', which is not its own")

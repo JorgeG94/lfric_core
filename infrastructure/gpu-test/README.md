@@ -165,8 +165,9 @@ Limits at present:
 - Sums over a field (inner products, for example) are done on the CPU, which
   copies the field back.
 - `acc` and `omp` do not move work arrays (see below).
-- A kernel that calls other routines, or that PSyclone cannot analyse, stays on
-  the CPU, where it uses OpenMP threads.
+- A kernel stays on the CPU, where it uses OpenMP threads, if it or a routine
+  that it calls uses variables of a module, or if PSyclone cannot analyse it.
+  The build log gives the reason ("CPU kernel").
 
 ## How the data gets to the GPU
 
@@ -185,6 +186,18 @@ right one, and until then the CPU copy is. There are no flags to keep up to date
   GPU-aware MPI, and `XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed`
   to pack the messages on the GPU.
 
+## What is changed in kernels
+
+The source of the kernels stays as it is. PSyclone changes the copies that it
+puts in the PSy-layer:
+
+- The routines that a kernel calls are copied too, and marked for the GPU
+  (`kernel_callees.py`).
+- A pointer that chooses between two arrays becomes a `merge` of the two,
+  because "do concurrent" does not allow it (`kernel_pointers.py`).
+- `matmul` and `dot_product` become loops.
+- Work arrays become arguments, as the next section explains.
+
 ## Work arrays of kernels
 
 Many kernels have a local array with one value per level. The number of levels
@@ -195,10 +208,11 @@ FAILED" on C96 with 70 levels.
 
 `infrastructure/build/psyclone/work_arrays.py` moves these arrays out of the
 loop without a change to the kernels' source. PSyclone gives the kernel a copy
-in which they are arguments, and each column gets its own part of memory that
-`infrastructure/source/utilities/kernel_work_mod.F90` allocates once. Loops that
-would need too much memory work on one batch of columns after another. The limit
-is 512 MB for each rank; set `LFRIC_GPU_WORK_MB` to change it.
+in which they are arguments, and does the same for the routines that it calls.
+Each column gets its own part of memory that
+`infrastructure/source/utilities/kernel_work_mod.F90` allocates once. Loops
+that would need too much memory work on one batch of columns after another. The
+limit is 512 MB for each rank; set `LFRIC_GPU_WORK_MB` to change it.
 
 The build log lists the arrays that were moved ("Moved out of") and those that
 were not ("Work array", with the reason).
