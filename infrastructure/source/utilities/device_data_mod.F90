@@ -79,6 +79,7 @@ module device_data_mod
   integer(int64) :: n_to_device  = 0_int64, bytes_to_device = 0_int64
   integer(int64) :: n_to_host    = 0_int64, bytes_to_host   = 0_int64
   integer(int64) :: n_created    = 0_int64
+  integer(int64) :: bytes_now    = 0_int64, bytes_peak      = 0_int64
   integer(int64) :: n_stale      = 0_int64
 #endif
 
@@ -176,9 +177,11 @@ contains
     if (device_is_mapped(array)) then
       n_stale = n_stale + 1_int64
       call unmap(array)
+      call count_bytes(-array%nbytes)
     end if
     call map(array, .false.)
     n_created = n_created + 1_int64
+    call count_bytes(array%nbytes)
 #endif
   end subroutine device_create
 
@@ -193,6 +196,7 @@ contains
       call map(array, .true.)
       n_mapped     = n_mapped + 1_int64
       bytes_mapped = bytes_mapped + array%nbytes
+      call count_bytes(array%nbytes)
     end if
 #endif
 #ifdef LFRIC_DEVICE_EMULATED
@@ -215,7 +219,10 @@ contains
     type(device_array_type), intent(in) :: array
 #if defined(LFRIC_DEVICE_SEPARATE) || defined(LFRIC_DEVICE_EMULATED)
     if (array%nbytes == 0_int64) return
-    if (device_is_mapped(array)) call unmap(array)
+    if (device_is_mapped(array)) then
+      call unmap(array)
+      call count_bytes(-array%nbytes)
+    end if
 #endif
   end subroutine device_release
 
@@ -343,6 +350,16 @@ contains
 #endif
   end function device_address
 
+#if defined(LFRIC_DEVICE_SEPARATE) || defined(LFRIC_DEVICE_EMULATED)
+  !> Keeps track of how much GPU memory the arrays use.
+  subroutine count_bytes(change)
+    implicit none
+    integer(int64), intent(in) :: change
+    bytes_now  = bytes_now + change
+    bytes_peak = max(bytes_peak, bytes_now)
+  end subroutine count_bytes
+#endif
+
   !> @brief Gives the address of an array on the CPU.
   !> @param[in] array  The array, from device_array
   function host_address(array) result(address)
@@ -378,6 +395,10 @@ contains
     call line('Copies to the GPU after that   ', n_to_device, bytes_to_device)
     call line('Copies back to the CPU         ', n_to_host, bytes_to_host)
     call line('Arrays freed but left on GPU   ', n_stale)
+    write( log_scratch_space, '(A,F0.3,A)' ) &
+      'Arrays used at most this much GPU memory: ', &
+      real(bytes_peak, real64) / 1.0e6_real64, ' MB'
+    call log_event( log_scratch_space, LOG_LEVEL_INFO )
 
   contains
 

@@ -10,7 +10,9 @@
 #   run_gpu_tests.sh halo    exchange one field between GPUs with YAXT
 #   run_gpu_tests.sh model   run simple_diffusion with "do concurrent" on the
 #                            GPU and compare it with the CPU
-#   run_gpu_tests.sh all     all three
+#   run_gpu_tests.sh all     the three above
+#   run_gpu_tests.sh speed   time the model's time steps on larger meshes, on
+#                            the CPU and on the GPU
 #
 # Settings, as environment variables:
 #   WORK         where to build                 (default: ./gpu-test-work)
@@ -26,6 +28,11 @@
 #                runs OpenACC, which uses the same PSyclone script)
 #   MODEL_RANKS  numbers of ranks for the model  (default: "1 2"). There must be
 #                a GPU for each rank.
+#   SPEED_SIZES  cells along a cube edge, for speed (default: "24 96 192")
+#   SPEED_LEVELS number of levels, for speed     (default: 70)
+#   SPEED_STEPS  number of time steps, for speed (default: 100)
+#   CPU_RANKS    ranks of the CPU runs, for speed (default: "1 6"). Each must be
+#                1, 2, 3 or a multiple of 6. Include one that fills the CPUs.
 #   CHECK_ON_CPU set to 1 to try the script with GNU compilers and no GPU
 ##############################################################################
 set -euo pipefail
@@ -43,6 +50,10 @@ CHECK_ON_CPU=${CHECK_ON_CPU:-0}
 YAXT_PATCH=${YAXT_PATCH:-1}
 MODEL_VARIANTS=${MODEL_VARIANTS:-dc}
 MODEL_RANKS=${MODEL_RANKS:-1 2}
+SPEED_SIZES=${SPEED_SIZES:-24 96 192}
+SPEED_LEVELS=${SPEED_LEVELS:-70}
+SPEED_STEPS=${SPEED_STEPS:-100}
+CPU_RANKS=${CPU_RANKS:-1 6}
 
 YAXT_VERSION=0.12.2.2
 YAXT_URL=https://github.com/pism/yaxt-mirror/archive/v$YAXT_VERSION.tar.gz
@@ -156,11 +167,11 @@ halo_test() {
 
 ##############################################################################
 build_model() {
-  local name=$1 script=$2 offload=$3 extra_ldflags=${4:-}
+  local name=$1 script=$2 offload=$3 extra_ldflags=${4:-} profile=${5:-fast-debug}
   # The directives setting changes flags as well as source, so start afresh.
   rm -rf "$WORK/model-$name" "$WORK/model-$name-bin"
   (cd "$CORE/applications/simple_diffusion" &&
-     export NO_XIOS=1 PROFILE=fast-debug FC=$MPIFC LDMPI=$MPIFC \
+     export NO_XIOS=1 PROFILE=$profile FC=$MPIFC LDMPI=$MPIFC \
             FPP="${FPP:-cpp -traditional-cpp}" CXX="${CXX:-g++}" \
             WORKING_DIR="$WORK/model-$name" BIN_DIR="$WORK/model-$name-bin" \
             PSYCLONE_TRANSFORMATION=$script LFRIC_OFFLOAD_DIRECTIVES=$offload \
@@ -252,7 +263,7 @@ report_totals() {
 
 compare_with_cpu() {
   python3 -I "$HERE/compare_checksums.py" \
-    "$WORK/run-cpu-$1/simple_diffusion-checksums.txt" \
+    "$WORK/run-${3:-cpu}-$1/simple_diffusion-checksums.txt" \
     "$WORK/run-$2/simple_diffusion-checksums.txt"
 }
 
@@ -297,6 +308,116 @@ model_test() {
 }
 
 ##############################################################################
+# speed_run <build> <ranks> <size> <name> [NAME=value ...]
+speed_run() {
+  local build=$1 ranks=$2 size=$3 run=speed-$3-$4 what=$4
+  shift 4
+  local dir=$WORK/run-$run
+  rm -rf "$dir"; mkdir -p "$dir"
+  ln -s "$WORK/meshes/mesh_C$size.nc" "$dir"
+  # The planet shrinks as the mesh grows, so that the length of a cell, and with
+  # it the longest stable time step, stays the same.
+  sed -e "s/use_xios_io *=.*/use_xios_io = .false./" \
+      -e "s/write_diag *=.*/write_diag = .false./" \
+      -e "s/timestep_end *=.*/timestep_end = '$SPEED_STEPS'/" \
+      -e "s/coord_space=.*/coord_space='Wchi'/" \
+      -e "s/coord_system=.*/coord_system='xyz'/" \
+      -e "s/number_of_layers=.*/number_of_layers=$SPEED_LEVELS,/" \
+      -e "s/C24/C$size/" \
+      -e "s/scaling_factor=.*/scaling_factor=$(echo "scale=6; 3000 / $size" | bc),/" \
+      "$CORE/applications/simple_diffusion/example/configuration.nml" \
+      > "$dir/configuration.nml"
+  if ! (cd "$dir" && ulimit -s unlimited 2> /dev/null
+        export OMP_NUM_THREADS=1 "$@"
+        $MPIRUN -n "$ranks" "$WORK/one-gpu-per-rank.sh" \
+          "$WORK/model-$build-bin/simple_diffusion" configuration.nml \
+          > "$WORK/run-$run.log" 2>&1); then
+    printf '%-18s failed, see %s\n' "$what" "$WORK/run-$run.log"
+    failed=1
+    return
+  fi
+  local log=$WORK/run-$run.log
+  if [ "$ranks" -gt 1 ]; then
+    # Each rank has a log file of its own. The first is PET0, PET00 and so on.
+    local logs=("$dir"/PET0*.Log)
+    log=${logs[0]}
+  fi
+  printf '%-18s ' "$what"
+  python3 -I "$HERE/step_time.py" "$log"
+}
+
+speed_test() {
+  build_yaxt
+  need psyclone "Install PSyclone 3.3.1."
+  need rose_picker "Install rose-picker."
+  need nf-config "Load NetCDF-Fortran built with the same compiler."
+  write_gpu_wrapper
+  export XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed
+  local v offload ranks size failed=0
+  echo "Building the mesh generator, and simple_diffusion with full optimisation"
+  logged "$WORK/mesh-tools.log" env NO_XIOS=1 PROFILE=production FC="$MPIFC" \
+    LDMPI="$MPIFC" FPP="${FPP:-cpp -traditional-cpp}" CXX="${CXX:-g++}" \
+    WORKING_DIR="$WORK/mesh-tools" BIN_DIR="$WORK/mesh-tools-bin" \
+    LFRIC_OFFLOAD_DIRECTIVES=none \
+    FFLAGS="-I$YAXT_DIR/include $(nf-config --fflags)" \
+    LDFLAGS="-L$YAXT_DIR/lib -Wl,-rpath,$YAXT_DIR/lib $(nf-config --flibs) ${ACC[0]:-}" \
+    make -C "$CORE/mesh_tools" -j "$JOBS" build
+  build_model cpu-fast nci-gadi "" "${ACC[0]:-}" production
+  for v in $MODEL_VARIANTS; do
+    offload=$v
+    # Without a GPU this only checks the script, so leave the emulation out.
+    [ "$CHECK_ON_CPU$v" != 1dc ] || offload=dc_managed
+    build_model "$v-fast" gpu "$offload" "" production
+  done
+  mkdir -p "$WORK/meshes"
+  for size in $SPEED_SIZES; do
+    if [ ! -e "$WORK/meshes/mesh_C$size.nc" ]; then
+      cat > "$WORK/meshes/C$size.nml" << EOF
+&mesh
+  mesh_file_prefix = 'mesh_C$size'
+  geometry = 'spherical'
+  topology = 'periodic'
+  n_meshes = 1
+  mesh_names = 'C$size'
+  partition_mesh = .false.
+  coord_sys = 'll'
+  rotate_mesh = .false.
+/
+&cubedsphere_mesh
+  edge_cells = $size
+  equatorial_latitude = 0.0
+  smooth_passes = 0
+/
+EOF
+      (cd "$WORK/meshes" && logged "$WORK/mesh-C$size.log" $MPIRUN -n 1 \
+         "$WORK/mesh-tools-bin/cubedsphere_mesh_generator" "C$size.nml")
+    fi
+    echo "===================================================================="
+    echo "C$size: $((6 * size * size)) columns of $SPEED_LEVELS levels," \
+         "$SPEED_STEPS time steps"
+    for ranks in $CPU_RANKS; do
+      speed_run cpu-fast "$ranks" "$size" "cpu-$ranks"
+    done
+    for ranks in $MODEL_RANKS; do
+      for v in $MODEL_VARIANTS; do
+        speed_run "$v-fast" "$ranks" "$size" "$v-$ranks"
+        sed -n -E 's/.*INFO : (Arrays used .*)/  \1/p' \
+          "$WORK/run-speed-$size-$v-$ranks.log" | head -n 1
+        # The initial field depends on the number of ranks.
+        if [ -e "$WORK/run-speed-$size-cpu-$ranks" ]; then
+          compare_with_cpu "$ranks" "speed-$size-$v-$ranks" "speed-$size-cpu" ||
+            failed=1
+        fi
+      done
+      if [ "$ranks" -gt 1 ] && [[ " $MODEL_VARIANTS " == *" dc "* ]]; then
+        speed_run dc-fast "$ranks" "$size" "dc-$ranks-cpu-halo" LFRIC_GPU_HALO=cpu
+      fi
+    done
+  done
+  [ "$failed" = 0 ] || die "at least one run failed or differs from the CPU"
+}
+
+##############################################################################
 data_test() {
   echo "Building the data test"
   # device_data_mod needs only these three things from LFRic's log_mod.
@@ -331,6 +452,7 @@ case "${1:-}" in
   data)  data_test ;;
   halo)  halo_test ;;
   model) model_test ;;
+  speed) speed_test ;;
   all)   data_test; halo_test; model_test ;;
-  *)     sed -n '8,29p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  *)     sed -n '8,38p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

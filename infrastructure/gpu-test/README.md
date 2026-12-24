@@ -1,6 +1,6 @@
 # First GPU tests
 
-`run_gpu_tests.sh` builds and runs three tests on an NVIDIA GPU node.
+`run_gpu_tests.sh` builds and runs its tests on an NVIDIA GPU node.
 
     cd <somewhere with a few GB of space>
     <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh data
@@ -118,6 +118,24 @@ In `dc`, no field was copied during a time step. What the compiler copied by
 itself was array descriptors, scalars and the results of reductions, at most 176
 bytes each. The times include set-up, and the C24 mesh is too small for the GPU
 to pay off or for the way halos are exchanged to matter.
+
+## `speed`: time steps on larger meshes
+
+    CPU_RANKS="1 24" MODEL_VARIANTS="dc dc_managed" \
+        <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh speed
+
+`simple_diffusion` is built with full optimisation (`PROFILE=production`) and
+run on cubed-sphere meshes that the script generates. The time of a step is taken
+from the log, without set-up and without the first ten steps. It includes the
+minimum and maximum of two fields, which the model logs every step. The GPU runs
+are compared with a CPU run on the same number of ranks, if there is one.
+
+For a fair comparison, include in `CPU_RANKS` a number of ranks that fills the
+node's CPUs. It must be 1, 2, 3 or a multiple of 6.
+
+With 70 levels on one GPU, LFRic's arrays need about 1.5 GB of GPU memory for
+C96, 6 GB for C192 and 24 GB for C384 (55,296, 221,184 and 884,736 columns). One
+rank needs about twice that much memory on the CPU.
 
 ## Using `do concurrent` in an application
 
