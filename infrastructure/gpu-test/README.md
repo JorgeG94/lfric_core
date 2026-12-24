@@ -1,0 +1,67 @@
+# First GPU tests
+
+`run_gpu_tests.sh` builds and runs two tests on an NVIDIA GPU node.
+
+    cd <somewhere with a few GB of space>
+    <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh halo
+    <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh model
+
+Everything is built under `./gpu-test-work`, with one log file per step. The
+settings (GPU type, MPI wrappers, number of ranks) are listed at the top of the
+script. The script does not install anything.
+
+## `halo`: exchange a field from GPU memory
+
+Two MPI ranks exchange the halo of one field in three ways: through the CPU,
+straight from GPU memory, and from GPU memory with a start and a finish, as
+LFRic does. YAXT, the library LFRic uses for its halos, does the packing. The
+CPU copy of the field is filled with a wrong value first, so an exchange that
+silently uses it fails. Every value is checked, and the three ways are timed on
+three field sizes.
+
+The test copies data to the GPU explicitly and does not use managed or unified
+memory.
+
+It needs:
+
+- a node with two GPUs, and one rank per GPU
+- NVHPC (24.11 or later is suggested; no version has been tested yet)
+- a GPU-aware MPI, with wrappers for `nvfortran` and `nvc`
+- autoconf, automake and libtool, to build YAXT 0.12.2.2, which is downloaded
+  (set `YAXT_SRC` if the node has no internet access)
+
+`halo_gpu_test.F90` does not use the LFRic library, so this test needs neither
+PSyclone nor NetCDF.
+
+## `model`: `do concurrent` against the CPU
+
+`simple_diffusion` is built twice, for the CPU and with `do concurrent` for the
+GPU. Both are run on one rank, and the final checksums must agree to a relative
+difference of 1e-12. The script also checks that loops were launched on the GPU.
+
+In addition to the above it needs one GPU, PSyclone 3.3.1, rose-picker, Jinja2
+and a NetCDF-Fortran built with `nvfortran`.
+
+## Using `do concurrent` in an application
+
+Set `LFRIC_OFFLOAD_DIRECTIVES` to `dc` and use the `gpu` optimisation script:
+
+    make build PSYCLONE_TRANSFORMATION=gpu LFRIC_OFFLOAD_DIRECTIVES=dc
+
+`acc` (OpenACC) and `omp` (OpenMP offload) use the same script. The application
+needs an `optimisation/gpu/psykal/global.py`; see the one in
+`applications/simple_diffusion`. The work is done in
+`infrastructure/build/psyclone/gpu_offload.py` and `do_concurrent.py`.
+
+Limits at present:
+
+- `dc` uses managed memory, like `acc` and `omp`. Explicit data transfers are
+  still to be written.
+- LFRic's own halo exchange still goes through the CPU.
+- A kernel that calls other routines, or that PSyclone cannot analyse, stays on
+  the CPU, where it uses OpenMP threads.
+
+## Without a GPU
+
+`CHECK_ON_CPU=1` runs both tests with GNU compilers. That checks the script and
+the generated code, but nothing about GPUs.
