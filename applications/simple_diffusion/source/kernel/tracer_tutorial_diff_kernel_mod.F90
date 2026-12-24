@@ -94,8 +94,7 @@ subroutine tracer_tutorial_diff_code( nlayers,                              &
 
   ! Internal variables
   integer(kind=i_def) :: k
-  real(kind=r_def)    :: d2dx
-  real(kind=r_def), dimension(0:nlayers-1) :: idx2
+  real(kind=r_def)    :: d2dx, idx2
 
   ! Assumed direction for derivatives in this kernel is:
   !  y
@@ -126,20 +125,20 @@ subroutine tracer_tutorial_diff_code( nlayers,                              &
   end if
 
 
-  ! Compute horizontal grid spacing - average of cell face values
-  ! N.B. not accounting for difference between w3 and wtheta heights
-  do k = 1, nlayers - 1
-    idx2(k) = (2.0_r_def/(dx_at_w2(map_w2(1)+k)+dx_at_w2(map_w2(3)+k)))**2
-  end do
-
   ! Horizontal theta diffusion
   ! Set to zero at k=0 as shear(k=0) isn't defined
   k = 0
   theta_inc(map_wt(1) + k) = 0.0_r_def
 
   do k = 1, nlayers - 1
+    ! Compute horizontal grid spacing - average of cell face values
+    ! N.B. not accounting for difference between w3 and wtheta heights
+    ! A scalar, not an array over k: on a GPU, an automatic array in a kernel
+    ! is allocated by each column from a small heap, which runs out on meshes
+    ! larger than C24.
+    idx2 = (2.0_r_def/(dx_at_w2(map_w2(1)+k)+dx_at_w2(map_w2(3)+k)))**2
     d2dx = (theta_n(map_wt_stencil(1,2) + k)  - 2.0_r_def*theta_n(map_wt_stencil(1,1) + k) +      &
-            theta_n(map_wt_stencil(1,4) + k) ) * idx2(k)
+            theta_n(map_wt_stencil(1,4) + k) ) * idx2
     theta_inc(map_wt(1) + k) = visc_h(map_wt(1) + k) * (d2dx)
   end do
 
