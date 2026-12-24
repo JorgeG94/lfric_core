@@ -106,11 +106,18 @@ when a temporary of the type was finalised. The generic now comes after the
 last specific binding, which avoids it. `nvfortran_binding_table.f90` is a
 small reproducer; 26.5 is not affected.
 
-With managed memory (now `dc_managed`), on one V100 with nvfortran 26.9
-(`GPU_ARCH=cc70`), the `dc` and `acc` builds
-both launched 1213 loops on the GPU and matched the CPU to a relative
-difference of 1.2e-14. The runs took 1.9 s (CPU), 2.7 s (`dc`) and 2.6 s
-(`acc`); the C24 mesh is too small for the GPU to pay off.
+Two V100s, nvfortran 26.9 (`GPU_ARCH=cc70`), 300 time steps, all in agreement
+with the CPU to 1.2e-14 (one rank) and 3.6e-15 (two ranks):
+
+| ranks | CPU | `dc` | `dc_managed` | `acc` |
+|---|---|---|---|---|
+| 1 | 1.89 s | 2.31 s | 2.66 s | 2.63 s |
+| 2 | 1.78 s | 2.34 s | 2.70 s | 2.67 s |
+
+In `dc`, no field was copied during a time step. What the compiler copied by
+itself was array descriptors, scalars and the results of reductions, at most 176
+bytes each. The times include set-up, and the C24 mesh is too small for the GPU
+to pay off or for the way halos are exchanged to matter.
 
 ## Using `do concurrent` in an application
 
