@@ -22,7 +22,7 @@
 module partition_mod
 
   use global_mesh_mod, only : global_mesh_type
-  use sort_mod,        only : bubble_sort
+  use sort_mod,        only : merge_sort
   use log_mod,         only : log_event,         &
                               log_scratch_space, &
                               LOG_LEVEL_ERROR,   &
@@ -747,6 +747,8 @@ contains
     integer :: orig_num_in_list     ! number of cells in list before halos are added
     integer :: ncell                ! Number of cells
     integer :: cell_id              ! Id of cell in the partition
+    logical(l_def), allocatable :: is_known(:) ! Whether each cell is in known_cells
+    type(linked_list_item_type), pointer :: known_cell ! Loops through known_cells
     logical :: cross_panels         ! Flag for partitioning across multiple cubed sphere panels
     logical :: check_orientation    ! Check for orientation changes when getting cell id's
     integer :: n_cross_panels       ! number of panels to decompose across
@@ -1089,13 +1091,24 @@ contains
     orig_num_in_list = known_cells%get_length()
     ! point at head of partition list
     loop => partition%get_head()
+    ! Flag the cells that are in known_cells, as searching the list for every
+    ! cell in the partition is very slow for large partitions
+    allocate( is_known(global_mesh%get_ncells()) )
+    is_known(:) = .false.
+    known_cell => known_cells%get_head()
+    do while ( associated(known_cell) )
+      is_known(known_cell%payload%get_id()) = .true.
+      known_cell => known_cell%next
+    end do
     ! update insert point to head of known_cells list
     insert_point => known_cells%get_head()
     if (partition%get_length() > 0) then
 
       do i = 1,partition%get_length()
 
-        if(.not. (known_cells%item_exists(loop%payload%get_id()))) then
+        if(.not. is_known(loop%payload%get_id())) then
+
+          is_known(loop%payload%get_id()) = .true.
 
           call known_cells%insert_item( linked_list_int_type(loop%payload%get_id()), &
                                         insert_point=insert_point, placement=before)
@@ -1107,6 +1120,7 @@ contains
       ! update num_inner cells added
       num_inner(max_stencil_depth)=known_cells%get_length()  - orig_num_in_list
     end if
+    deallocate( is_known )
 
     allocate(partitioned_cells(known_cells%get_length()))
     ! reset loop to start of known_cells
@@ -1125,36 +1139,32 @@ contains
     call known_cells%clear()
 
     ! Cell ids within the separate groups have to be in numerical order.
-    ! so (bubble) sort the separate groups
+    ! so sort the separate groups
     !
     ! Sort the individual depths of inner halo cells
     end_sort=0
     do depth = max_stencil_depth, 1, -1
       start_sort = end_sort + 1
       end_sort = start_sort + num_inner(depth) - 1
-      call bubble_sort( end_sort-start_sort+1, &
-                        partitioned_cells(start_sort:end_sort) )
+      call merge_sort( partitioned_cells(start_sort:end_sort) )
     end do
     !
     ! Sort edge cells
     start_sort = end_sort + 1
     end_sort = start_sort + num_edge - 1
-    call bubble_sort( end_sort-start_sort+1, &
-                      partitioned_cells(start_sort:end_sort) )
+    call merge_sort( partitioned_cells(start_sort:end_sort) )
     !
     ! Sort the individual depths of halo cells
     do depth = 1,max_stencil_depth
       start_sort = end_sort + 1
       end_sort = start_sort + num_halo(depth) - 1
-      call bubble_sort( end_sort-start_sort+1, &
-                        partitioned_cells(start_sort:end_sort) )
+      call merge_sort( partitioned_cells(start_sort:end_sort) )
     end do
     !
     ! Sort the ghost halo
     start_sort = end_sort + 1
     end_sort = start_sort + num_ghost - 1
-    call bubble_sort( end_sort-start_sort+1, &
-                      partitioned_cells(start_sort:end_sort) )
+    call merge_sort( partitioned_cells(start_sort:end_sort) )
 
     nullify( last, start_subsect, insert_point, loop )
 

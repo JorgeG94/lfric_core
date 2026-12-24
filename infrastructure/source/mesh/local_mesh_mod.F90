@@ -297,17 +297,13 @@ contains
     integer(i_def)                               :: cell_gid
     integer(i_def)                               :: vertex
     integer(i_def)                               :: edge
-    integer(i_def)                               :: counter
     integer(i_def), allocatable                  :: tmp_list(:)
+    integer(i_def), allocatable                  :: vert_lid_from_gid(:)
+    integer(i_def), allocatable                  :: edge_lid_from_gid(:)
     integer(i_def), allocatable                  :: vert_lid_gid_map(:)
     integer(i_def), allocatable                  :: edge_lid_gid_map(:)
     integer(i_def)                               :: vert_gid
     integer(i_def)                               :: edge_gid
-
-    logical (l_def)                              :: new_unique_vertex
-    logical (l_def)                              :: new_unique_edge
-
-    integer(i_def)                               :: local_vertex
 
     integer(i_def), allocatable :: tmp_edge_lid_gid_map(:)
     integer(i_def), allocatable :: tmp_vert_on_edge_gid(:,:)
@@ -411,26 +407,22 @@ contains
     allocate( self%vert_on_cell_gid(self%nverts_per_cell, self%last_ghost_cell) )
     allocate( self%vert_on_cell(self%nverts_per_cell, self%last_ghost_cell) )
     allocate( tmp_list(self%last_ghost_cell*self%nverts_per_cell) )
+    ! The LID of each vertex GID, or zero if it has not been met yet.
+    allocate( vert_lid_from_gid(global_mesh%get_nverts()) )
+    vert_lid_from_gid(:) = 0_i_def
     self%n_unique_vertices = 0_i_def
     do cell_lid = 1, self%last_ghost_cell
       cell_gid = self%get_gid_from_lid(cell_lid)
       call global_mesh%get_vert_on_cell( cell_gid, &
                                          self%vert_on_cell_gid(:,cell_lid) )
       do vertex = 1, self%nverts_per_cell
-        new_unique_vertex = .true.
-        do counter = 1, self%n_unique_vertices
-          if (tmp_list(counter) == self%vert_on_cell_gid(vertex,cell_lid)) then
-            new_unique_vertex = .false.
-            self%vert_on_cell(vertex,cell_lid) = counter
-            exit
-          end if
-        end do
-        if ( new_unique_vertex ) then
+        vert_gid = self%vert_on_cell_gid(vertex,cell_lid)
+        if ( vert_lid_from_gid(vert_gid) == 0_i_def ) then
           self%n_unique_vertices = self%n_unique_vertices + 1
-          tmp_list(self%n_unique_vertices) = &
-                             self%vert_on_cell_gid(vertex, cell_lid)
-          self%vert_on_cell(vertex,cell_lid) = self%n_unique_vertices
+          tmp_list(self%n_unique_vertices) = vert_gid
+          vert_lid_from_gid(vert_gid) = self%n_unique_vertices
         end if
+        self%vert_on_cell(vertex,cell_lid) = vert_lid_from_gid(vert_gid)
       end do
     end do
     allocate( vert_lid_gid_map(self%n_unique_vertices) )
@@ -445,6 +437,10 @@ contains
     allocate( tmp_edge_lid_gid_map(   self%last_ghost_cell*self%nedges_per_cell ) )
     allocate( tmp_vert_on_edge_gid( 2,self%last_ghost_cell*self%nedges_per_cell ) )
 
+    ! The LID of each edge GID, or zero if it has not been met yet.
+    allocate( edge_lid_from_gid(global_mesh%get_nedges()) )
+    edge_lid_from_gid(:) = 0_i_def
+
     self%n_unique_edges = 0_i_def
 
     do cell_lid = 1, self%last_ghost_cell
@@ -454,31 +450,24 @@ contains
                                          self%edge_on_cell_gid(:,cell_lid) )
       do edge = 1, self%nedges_per_cell
 
-        new_unique_edge = .true.
+        edge_gid = self%edge_on_cell_gid(edge, cell_lid)
 
-        ! Check to see if this edge lid has been registered already.
-        do counter = 1, self%n_unique_edges
-          if ( tmp_edge_lid_gid_map(counter) == self%edge_on_cell_gid(edge,cell_lid) ) then
-            self%edge_on_cell(edge,cell_lid) = counter
-            new_unique_edge = .false.
-            exit
-          end if
-        end do
-
-        if ( new_unique_edge ) then
+        if ( edge_lid_from_gid(edge_gid) == 0_i_def ) then
           ! New unique edge identified.
           self%n_unique_edges = self%n_unique_edges + 1
-          self%edge_on_cell(edge,cell_lid) = self%n_unique_edges
+          edge_lid_from_gid(edge_gid) = self%n_unique_edges
 
           ! Extract the GIDs of nodes attached to the edge (using LID).
-          edge_gid = self%edge_on_cell_gid(edge, cell_lid)
           tmp_edge_lid_gid_map(self%n_unique_edges) = edge_gid
           tmp_vert_on_edge_gid(:,self%n_unique_edges) = &
                                               global_mesh%get_vert_on_edge(edge_gid)
         end if
 
+        self%edge_on_cell(edge,cell_lid) = edge_lid_from_gid(edge_gid)
+
       end do  ! edge
     end do  ! cell_lid
+    deallocate( edge_lid_from_gid )
 
     allocate( edge_lid_gid_map, source=tmp_edge_lid_gid_map(1:self%n_unique_edges) )
     deallocate( tmp_edge_lid_gid_map )
@@ -490,14 +479,11 @@ contains
     allocate( self%vert_on_edge(2,self%n_unique_edges) )
     do edge=1, self%n_unique_edges
       do vertex=1,2
-        do local_vertex=1, self%n_unique_vertices
-          if ( self%vert_on_edge_gid(vertex, edge) == vert_lid_gid_map(local_vertex) ) then
-            self%vert_on_edge(vertex, edge) = local_vertex
-            exit
-          end if
-        end do
+        self%vert_on_edge(vertex, edge) = &
+                          vert_lid_from_gid(self%vert_on_edge_gid(vertex, edge))
       end do
     end do
+    deallocate( vert_lid_from_gid )
 
     ! Set cell ownership for each vertex.
     allocate( self%vert_cell_owner(self%n_unique_vertices) )

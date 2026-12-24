@@ -9,7 +9,7 @@
 module sort_mod_test
 
   use constants_mod, only : i_def
-  use sort_mod, only      : bubble_sort
+  use sort_mod, only      : bubble_sort, merge_sort
 
   use funit
 
@@ -56,6 +56,15 @@ contains
 
     ! Sort without index
     call bubble_sort( 5_i_def, input )
+
+    @assertEqual( answer, input )
+
+    ! Reset input data
+    input(1:5) = (/8_i_def, 12_i_def, 0_i_def, 3_i_def, 8_i_def/)
+
+    ! Merge sort, also of an empty section
+    call merge_sort( input )
+    call merge_sort( input(3:2) )
 
     @assertEqual( answer, input )
 
