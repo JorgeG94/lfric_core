@@ -28,7 +28,9 @@ module driver_io_mod
   use lfric_xios_context_mod,  only: lfric_xios_context_type
 #endif
   use linked_list_mod,         only: linked_list_type
+#ifdef USE_XIOS
   use lfric_xios_action_mod,   only: advance
+#endif
   use mesh_mod,                only: mesh_type
   use mesh_collection_mod,     only: mesh_collection
   use model_clock_mod,         only: model_clock_type
@@ -105,7 +107,9 @@ contains
     procedure(io_configuration_callback), &
                             optional                :: before_close
 
+#ifdef USE_XIOS
     type(lfric_xios_context_type), pointer :: context
+#endif
 
     logical(l_def) :: use_xios_io
 

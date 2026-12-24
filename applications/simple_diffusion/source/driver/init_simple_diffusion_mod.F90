@@ -13,17 +13,24 @@ module init_simple_diffusion_mod
 
   use sci_assign_field_random_range_alg_mod, &
                                       only: assign_field_random_range
-  use constants_mod,                  only : i_def, r_def, l_def
+  use constants_mod,                  only : i_def, r_def
+#ifdef USE_XIOS
+  use constants_mod,                  only : l_def
+#endif
   use driver_modeldb_mod,             only : modeldb_type
   use field_collection_mod,           only : field_collection_type
   use field_mod,                      only : field_type
+#ifdef USE_XIOS
   use field_parent_mod,               only : write_interface
+#endif
   use function_space_collection_mod,  only : function_space_collection
   use function_space_mod,             only : function_space_type
   use fs_continuity_mod,              only : Wtheta
   use log_mod,                        only : log_event, log_level_trace
   use mesh_mod,                       only : mesh_type
+#ifdef USE_XIOS
   use lfric_xios_write_mod,           only : write_field_generic
+#endif
   use simple_diffusion_constants_mod, only : create_simple_diffusion_constants
 
   implicit none
@@ -46,20 +53,26 @@ module init_simple_diffusion_mod
     type(modeldb_type), intent(inout)        :: modeldb
     type( field_type )                       :: diffusion_field
     type( field_collection_type ), pointer   :: depository
+#ifdef USE_XIOS
     procedure(write_interface), pointer      :: tmp_ptr
+#endif
     real(kind=r_def), parameter              :: min_val = 280.0_r_def
     real(kind=r_def), parameter              :: max_val = 330.0_r_def
 
     type(function_space_type), pointer :: fs
 
+#ifdef USE_XIOS
     logical(l_def) :: write_diag, use_xios_io
+#endif
     integer(i_def) :: order_h, order_v
 
     order_h = modeldb%config%finite_element%element_order_h()
     order_v = modeldb%config%finite_element%element_order_v()
 
+#ifdef USE_XIOS
     write_diag  = modeldb%config%io%write_diag()
     use_xios_io = modeldb%config%io%use_xios_io()
+#endif
 
     fs => function_space_collection%get_fs(mesh, order_h, order_v, Wtheta)
 
@@ -71,10 +84,12 @@ module init_simple_diffusion_mod
     call diffusion_field%initialise(fs, name="diffusion_field")
 
     ! Set up field with an IO behaviour (XIOS only at present)
+#ifdef USE_XIOS
     if (write_diag .and. use_xios_io) then
        tmp_ptr => write_field_generic
        call diffusion_field%set_write_behaviour(tmp_ptr)
     end if
+#endif
 
     ! Add field to modeldb
     depository => modeldb%fields%get_field_collection("depository")

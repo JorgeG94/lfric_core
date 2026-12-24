@@ -21,8 +21,13 @@ export CORE_ROOT_DIR    ?= ../..
 export INTERNAL_DEPENDENCIES = $(CORE_ROOT_DIR)/infrastructure \
                                $(CORE_ROOT_DIR)/components/driver \
                                $(CORE_ROOT_DIR)/components/science \
-                               $(CORE_ROOT_DIR)/components/inventory \
-                               $(CORE_ROOT_DIR)/components/lfric-xios
+                               $(CORE_ROOT_DIR)/components/inventory
+
+# Define NO_XIOS to build without the XIOS I/O server. Such a build writes no
+# diagnostics, so "use_xios_io" must be .false. in the configuration.
+ifndef NO_XIOS
+  INTERNAL_DEPENDENCIES += $(CORE_ROOT_DIR)/components/lfric-xios
+endif
 
 export SUITE_GROUP ?= developer
 export SUITE_GROUP_NAME ?= $(notdir $(realpath $(shell pwd)/$(CORE_ROOT_DIR)))-$(PROJECT_NAME)-.*
