@@ -6,6 +6,14 @@ repetition, so that loop has one iteration. The loop over the points inside it
 has no directive, and unless the compiler parallelises it by itself it runs on
 a single GPU thread. collapse(2) shares out both loops.
 
+Measured between two V100s with halo_gpu_test.F90 (nvfortran 26.9, 70 levels),
+in ms per exchange:
+
+  columns per rank    as shipped    with this patch
+       32 x 32            1.48           0.078
+      128 x 128           6.72           0.085
+      512 x 512          26.5            0.107
+
 Against YAXT 0.12.2.2. Not submitted to YAXT.
 
 --- a/src/xt_ddt.c

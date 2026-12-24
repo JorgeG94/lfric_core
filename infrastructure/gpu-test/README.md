@@ -32,11 +32,14 @@ It needs:
 
 Two changes are made to how YAXT is built:
 
-- nvfortran 26.9 cannot compile programs that use YAXT's module in its default
-  form, so YAXT is configured with `acx_cv_fc_abstract_interface=no`.
+- nvfortran 26.5 and 26.9 cannot compile programs that use YAXT's module in its
+  default form, so YAXT is configured with `acx_cv_fc_abstract_interface=no`.
   `nvfortran_reexport.f90` is a small reproducer.
 - `yaxt_parallel_pack.patch` makes YAXT share the packing of a message between
   GPU threads. `YAXT_PATCH=0` builds YAXT without it, for comparison.
+
+Between two V100s, with the patch, an exchange from GPU memory took about 0.1 ms
+at all three sizes. Without it, it took between 1.5 and 26.5 ms.
 
 The CPU path copies the whole field to the CPU and back, not only the points
 that are exchanged, so its time grows with the field and not with the halo.
@@ -51,7 +54,12 @@ GPU. Both are run on one rank, and the final checksums must agree to a relative
 difference of 1e-12. The script also checks that loops were launched on the GPU.
 
 In addition to the above it needs one GPU, PSyclone 3.3.1, rose-picker, Jinja2
-and a NetCDF-Fortran built with `nvfortran`.
+and a NetCDF-Fortran built with `nvfortran`. The Python tools can go in an
+environment of their own, which has no compilers to get in the way:
+
+    conda create -p ./lfric-tools -c conda-forge python=3.12 pip rose-picker
+    ./lfric-tools/bin/pip install psyclone==3.3.1
+    export PATH=$PWD/lfric-tools/bin:$PATH
 
 ## Using `do concurrent` in an application
 
