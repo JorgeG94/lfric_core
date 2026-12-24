@@ -13,6 +13,9 @@
 #   run_gpu_tests.sh all     the three above
 #   run_gpu_tests.sh speed   time the model's time steps on larger meshes, on
 #                            the CPU and on the GPU
+#   run_gpu_tests.sh gungho  run GungHo, the dynamical core of the atmosphere
+#                            model, on the CPU and on the GPU: compare the
+#                            answers on a small mesh, then time larger ones
 #
 # Settings, as environment variables:
 #   WORK         where to build                 (default: ./gpu-test-work)
@@ -33,6 +36,15 @@
 #   SPEED_STEPS  number of time steps, for speed (default: 100)
 #   CPU_RANKS    ranks of the CPU runs, for speed (default: "1 6"). Each must be
 #                1, 2, 3 or a multiple of 6. Include one that fills the CPUs.
+#   APPS         a copy of lfric_apps, for gungho (default: next to lfric_core)
+#   GUNGHO_VARIANTS GPU builds of GungHo         (default: dc_managed)
+#   GUNGHO_SIZES cells along a cube edge to time GungHo with, multiples of 8
+#                (default: "48 96"). Set to "" to only compare the answers.
+#   GUNGHO_LEVELS number of levels, for the same (default: 30)
+#   GUNGHO_STEPS number of time steps, for the same (default: 20)
+#   GUNGHO_PROFILE set to production to compare the answers of optimised builds
+#                (default: fast-debug)
+#   GUNGHO_TOLERANCE allowed relative difference (default: 1.0e-9, see README.md)
 #   CHECK_ON_CPU set to 1 to try the script with GNU compilers and no GPU
 ##############################################################################
 set -euo pipefail
@@ -54,6 +66,13 @@ SPEED_SIZES=${SPEED_SIZES:-24 96 192}
 SPEED_LEVELS=${SPEED_LEVELS:-70}
 SPEED_STEPS=${SPEED_STEPS:-100}
 CPU_RANKS=${CPU_RANKS:-1 6}
+APPS=${APPS:-$CORE/../lfric_apps}
+GUNGHO_VARIANTS=${GUNGHO_VARIANTS:-dc_managed}
+GUNGHO_SIZES=${GUNGHO_SIZES-48 96}
+GUNGHO_LEVELS=${GUNGHO_LEVELS:-30}
+GUNGHO_STEPS=${GUNGHO_STEPS:-20}
+GUNGHO_PROFILE=${GUNGHO_PROFILE:-fast-debug}
+GUNGHO_TOLERANCE=${GUNGHO_TOLERANCE:-1.0e-9}
 
 YAXT_VERSION=0.12.2.2
 YAXT_URL=https://github.com/pism/yaxt-mirror/archive/v$YAXT_VERSION.tar.gz
@@ -166,11 +185,14 @@ halo_test() {
 }
 
 ##############################################################################
+# build_model <name> <PSyclone script> <directives> [<linker flags> [<profile>
+#             [<application's directory>]]]
 build_model() {
   local name=$1 script=$2 offload=$3 extra_ldflags=${4:-} profile=${5:-fast-debug}
+  local app=${6:-$CORE/applications/simple_diffusion}
   # The directives setting changes flags as well as source, so start afresh.
   rm -rf "$WORK/model-$name" "$WORK/model-$name-bin"
-  (cd "$CORE/applications/simple_diffusion" &&
+  (cd "$app" &&
      export NO_XIOS=1 PROFILE=$profile FC=$MPIFC LDMPI=$MPIFC \
             FPP="${FPP:-cpp -traditional-cpp}" CXX="${CXX:-g++}" \
             WORKING_DIR="$WORK/model-$name" BIN_DIR="$WORK/model-$name-bin" \
@@ -308,6 +330,51 @@ model_test() {
 }
 
 ##############################################################################
+build_mesh_generator() {
+  logged "$WORK/mesh-tools.log" env NO_XIOS=1 PROFILE=production FC="$MPIFC" \
+    LDMPI="$MPIFC" FPP="${FPP:-cpp -traditional-cpp}" CXX="${CXX:-g++}" \
+    WORKING_DIR="$WORK/mesh-tools" BIN_DIR="$WORK/mesh-tools-bin" \
+    LFRIC_OFFLOAD_DIRECTIVES=none \
+    FFLAGS="-I$YAXT_DIR/include $(nf-config --fflags)" \
+    LDFLAGS="-L$YAXT_DIR/lib -Wl,-rpath,$YAXT_DIR/lib $(nf-config --flibs) ${ACC[0]:-}" \
+    make -C "$CORE/mesh_tools" -j "$JOBS" build
+}
+
+# make_mesh <size> [<number of meshes>]
+# Each further mesh has half as many cells along an edge as the one before.
+make_mesh() {
+  local size=$1 count=${2:-1} name=mesh_C$1 names="'C$1'" cells=$1 maps="" n
+  [ "$count" = 1 ] || name=${name}_MG
+  if [ -e "$WORK/meshes/$name.nc" ]; then return; fi
+  for ((n = 1; n < count; n++)); do
+    maps="$maps${maps:+,}'C$size:C$((size / 2))'"
+    size=$((size / 2))
+    names="$names,'C$size'"
+    cells="$cells,$size"
+  done
+  mkdir -p "$WORK/meshes"
+  cat > "$WORK/meshes/$name.nml" << EOF
+&mesh
+  mesh_file_prefix = '$name'
+  geometry = 'spherical'
+  topology = 'periodic'
+  n_meshes = $count
+  mesh_names = $names
+  ${maps:+mesh_maps = $maps}
+  partition_mesh = .false.
+  coord_sys = 'll'
+  rotate_mesh = .false.
+/
+&cubedsphere_mesh
+  edge_cells = $cells
+  equatorial_latitude = 0.0
+  smooth_passes = 0
+/
+EOF
+  (cd "$WORK/meshes" && logged "$WORK/$name.log" $MPIRUN -n 1 \
+     "$WORK/mesh-tools-bin/cubedsphere_mesh_generator" "$name.nml")
+}
+
 # speed_run <build> <ranks> <size> <name> [NAME=value ...]
 speed_run() {
   local build=$1 ranks=$2 size=$3 run=speed-$3-$4 what=$4
@@ -355,13 +422,7 @@ speed_test() {
   export XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed
   local v offload ranks size failed=0
   echo "Building the mesh generator, and simple_diffusion with full optimisation"
-  logged "$WORK/mesh-tools.log" env NO_XIOS=1 PROFILE=production FC="$MPIFC" \
-    LDMPI="$MPIFC" FPP="${FPP:-cpp -traditional-cpp}" CXX="${CXX:-g++}" \
-    WORKING_DIR="$WORK/mesh-tools" BIN_DIR="$WORK/mesh-tools-bin" \
-    LFRIC_OFFLOAD_DIRECTIVES=none \
-    FFLAGS="-I$YAXT_DIR/include $(nf-config --fflags)" \
-    LDFLAGS="-L$YAXT_DIR/lib -Wl,-rpath,$YAXT_DIR/lib $(nf-config --flibs) ${ACC[0]:-}" \
-    make -C "$CORE/mesh_tools" -j "$JOBS" build
+  build_mesh_generator
   build_model cpu-fast nci-gadi "" "${ACC[0]:-}" production
   for v in $MODEL_VARIANTS; do
     offload=$v
@@ -369,29 +430,8 @@ speed_test() {
     [ "$CHECK_ON_CPU$v" != 1dc ] || offload=dc_managed
     build_model "$v-fast" gpu "$offload" "" production
   done
-  mkdir -p "$WORK/meshes"
   for size in $SPEED_SIZES; do
-    if [ ! -e "$WORK/meshes/mesh_C$size.nc" ]; then
-      cat > "$WORK/meshes/C$size.nml" << EOF
-&mesh
-  mesh_file_prefix = 'mesh_C$size'
-  geometry = 'spherical'
-  topology = 'periodic'
-  n_meshes = 1
-  mesh_names = 'C$size'
-  partition_mesh = .false.
-  coord_sys = 'll'
-  rotate_mesh = .false.
-/
-&cubedsphere_mesh
-  edge_cells = $size
-  equatorial_latitude = 0.0
-  smooth_passes = 0
-/
-EOF
-      (cd "$WORK/meshes" && logged "$WORK/mesh-C$size.log" $MPIRUN -n 1 \
-         "$WORK/mesh-tools-bin/cubedsphere_mesh_generator" "C$size.nml")
-    fi
+    make_mesh "$size"
     echo "===================================================================="
     echo "C$size: $((6 * size * size)) columns of $SPEED_LEVELS levels," \
          "$SPEED_STEPS time steps"
@@ -415,6 +455,140 @@ EOF
     done
   done
   [ "$failed" = 0 ] || die "at least one run failed or differs from the CPU"
+}
+
+##############################################################################
+# run_gungho <build> <ranks> <size> <levels> <steps> <name> [NAME=value ...]
+run_gungho() {
+  local build=$1 ranks=$2 size=$3 levels=$4 steps=$5 run=gungho-$6
+  shift 6
+  local dir=$WORK/run-$run example=$APPS/applications/gungho_model/example
+  rm -rf "$dir"; mkdir -p "$dir"
+  if [ "$size" = 16 ]; then
+    ln -s "$(realpath "$example/mesh_C16_MG.nc")" "$dir"
+  else
+    ln -s "$WORK/meshes/mesh_C${size}_MG.nc" "$dir"
+  fi
+  # A time step of an hour on C16, and shorter in proportion on finer meshes.
+  sed -e "s/use_xios_io=.*/use_xios_io=.false.,/" \
+      -e "s/write_diag=.*/write_diag=.false.,/" \
+      -e "s/write_initial=.*/write_initial=.false.,/" \
+      -e "s/timestep_end=.*/timestep_end='$steps',/" \
+      -e "s/number_of_layers=.*/number_of_layers=$levels,/" \
+      -e "s/^dt=.*/dt=$((3600 * 16 / size)),/" \
+      -e "s/'C2'/'C$((size / 8))'/; s/'C4'/'C$((size / 4))'/" \
+      -e "s/'C8'/'C$((size / 2))'/; s/C16/C$size/" \
+      "$example/configuration.nml" > "$dir/configuration.nml"
+  # With parts of several cube faces on one rank, the treatment of the edges of
+  # the faces in this example makes GungHo stop in its first step. This happens
+  # on the CPU, and in the code this work started from.
+  if [ "$ranks" -gt 1 ] && [ "$ranks" -lt 6 ]; then
+    sed -i -e "s/panel_edge_treatment=.*/panel_edge_treatment='none'/" \
+      "$dir/configuration.nml"
+  fi
+  # Some kernels have large arrays on the stack.
+  (cd "$dir" && ulimit -s unlimited 2> /dev/null
+   export OMP_NUM_THREADS=1 "$@"
+   $MPIRUN -n "$ranks" "$WORK/one-gpu-per-rank.sh" \
+     "$WORK/model-$build-bin/gungho_model" configuration.nml \
+     > "$WORK/run-$run.log" 2>&1) && return
+  echo "  failed, see $WORK/run-$run.log"
+  failed=1
+  return 1
+}
+
+# report_gungho <name> <ranks> <first steps to leave out>
+report_gungho() {
+  local log=$WORK/run-gungho-$1.log
+  if [ "$2" -gt 1 ]; then
+    local logs=("$WORK/run-gungho-$1"/PET0*.Log)
+    log=${logs[0]}
+  fi
+  printf '%-22s ' "$1"
+  python3 -I "$HERE/step_time.py" "$log" "Start of timestep" "$3"
+}
+
+compare_gungho() {
+  python3 -I "$HERE/compare_checksums.py" \
+    "$WORK/run-gungho-$1/gungho_model-checksums.txt" \
+    "$WORK/run-gungho-$2/gungho_model-checksums.txt" "$3"
+}
+
+gungho_test() {
+  APPS=$(cd "$APPS" 2> /dev/null && pwd) ||
+    die "cannot find lfric_apps. Set APPS to a copy of it."
+  build_yaxt
+  need psyclone "Install PSyclone 3.3.1."
+  need rose_picker "Install rose-picker."
+  need nf-config "Load NetCDF-Fortran built with the same compiler."
+  write_gpu_wrapper
+  export XT_CONFIG_DEFAULT_EXCHANGE_METHOD=irecv_isend_ddt_packed
+  export CORE_ROOT_DIR=$CORE APPS_ROOT_DIR=$APPS
+  # The build fetches the description of JULES's settings from GitHub over SSH,
+  # which needs an account and a key. The repository is public, so use HTTPS.
+  local n=${GIT_CONFIG_COUNT:-0}
+  export GIT_CONFIG_COUNT=$((n + 1)) \
+         "GIT_CONFIG_KEY_$n=url.https://github.com/.insteadOf" \
+         "GIT_CONFIG_VALUE_$n=git@github.com:"
+  local app=$APPS/applications/gungho_model
+  local v ranks size name before after failed=0
+  echo "Building GungHo for the CPU, then for the GPU: $GUNGHO_VARIANTS"
+  build_model gungho-cpu cpu none "${ACC[0]:-}" "$GUNGHO_PROFILE" "$app"
+  for v in $GUNGHO_VARIANTS; do
+    build_model "gungho-$v" gpu "$v" "" "$GUNGHO_PROFILE" "$app"
+  done
+  echo "===================================================================="
+  echo "Baroclinic wave on C16 with 30 levels, 10 time steps"
+  for ranks in $MODEL_RANKS; do
+    echo "cpu, $ranks rank(s)"
+    run_gungho gungho-cpu "$ranks" 16 30 10 "cpu-$ranks" || continue
+    for v in $GUNGHO_VARIANTS; do
+      echo "$v, $ranks rank(s)"
+      run_gungho "gungho-$v" "$ranks" 16 30 10 "$v-$ranks" || continue
+      compare_gungho "cpu-$ranks" "$v-$ranks" "$GUNGHO_TOLERANCE" || failed=1
+    done
+  done
+  if [ "$CHECK_ON_CPU" != 1 ]; then
+    for v in $GUNGHO_VARIANTS; do
+      # Two runs of different length tell what one more time step launches.
+      run_gungho "gungho-$v" 1 16 30 2 "$v-loops-2" NVCOMPILER_ACC_NOTIFY=1 &&
+        run_gungho "gungho-$v" 1 16 30 3 "$v-loops-3" NVCOMPILER_ACC_NOTIFY=1 ||
+        continue
+      before=$(grep -c "launch CUDA kernel" "$WORK/run-gungho-$v-loops-2.log" || true)
+      after=$(grep -c "launch CUDA kernel" "$WORK/run-gungho-$v-loops-3.log" || true)
+      echo "$v: $((after - before)) loops on the GPU in one time step"
+      [ "$after" -gt "$before" ] || { echo "nothing ran on the GPU"; failed=1; }
+    done
+  fi
+  [ "$failed" = 0 ] || die "at least one run failed or differs from the CPU"
+
+  [ -n "$GUNGHO_SIZES" ] || return 0
+  echo "Building the mesh generator, and GungHo with full optimisation"
+  build_mesh_generator
+  build_model gungho-cpu-fast cpu none "${ACC[0]:-}" production "$app"
+  for v in $GUNGHO_VARIANTS; do
+    build_model "gungho-$v-fast" gpu "$v" "" production "$app"
+  done
+  for size in $GUNGHO_SIZES; do
+    [ $((size % 8)) = 0 ] || die "$size in GUNGHO_SIZES is not a multiple of 8"
+    [ "$size" = 16 ] || make_mesh "$size" 4
+    echo "===================================================================="
+    echo "C$size: $((6 * size * size)) columns of $GUNGHO_LEVELS levels," \
+         "$GUNGHO_STEPS time steps"
+    for ranks in $CPU_RANKS; do
+      name=C$size-cpu-$ranks
+      run_gungho gungho-cpu-fast "$ranks" "$size" "$GUNGHO_LEVELS" \
+        "$GUNGHO_STEPS" "$name" && report_gungho "$name" "$ranks" 3
+    done
+    for ranks in $MODEL_RANKS; do
+      for v in $GUNGHO_VARIANTS; do
+        name=C$size-$v-$ranks
+        run_gungho "gungho-$v-fast" "$ranks" "$size" "$GUNGHO_LEVELS" \
+          "$GUNGHO_STEPS" "$name" && report_gungho "$name" "$ranks" 3
+      done
+    done
+  done
+  [ "$failed" = 0 ] || die "at least one run failed"
 }
 
 ##############################################################################
@@ -457,6 +631,7 @@ case "${1:-}" in
   halo)  halo_test ;;
   model) model_test ;;
   speed) speed_test ;;
+  gungho) gungho_test ;;
   all)   data_test; halo_test; model_test ;;
-  *)     sed -n '8,38p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  *)     sed -n '8,48p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

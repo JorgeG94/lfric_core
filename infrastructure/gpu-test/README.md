@@ -139,6 +139,54 @@ With 70 levels on one GPU, LFRic's arrays need about 1.5 GB of GPU memory for
 C96, 6 GB for C192 and 24 GB for C384 (55,296, 221,184 and 884,736 columns). One
 rank needs about twice that much memory on the CPU.
 
+## `gungho`: the dynamical core
+
+    APPS=<lfric_apps> \
+        <lfric_core>/infrastructure/gpu-test/run_gpu_tests.sh gungho
+
+GungHo is built from a copy of lfric_apps, for the CPU and for the GPU. Both run
+the baroclinic wave of `gungho_model`'s example (C16, 30 levels) for 10 time
+steps, on one rank and then on two (`MODEL_RANKS`), and the checksums of
+density, potential temperature and wind are compared.
+
+The checksums may differ by 1e-9 (`GUNGHO_TOLERANCE`), and not by 1e-12 as in
+the `model` test. GungHo solves for the pressure in 32-bit numbers and stops
+iterating early, so rounding shows much more. Relative differences between CPU
+runs, C16, one rank, GFortran, without and with fused multiply-add
+(`fast-debug` against `production` with `-mfma`):
+
+| time steps | density | potential temperature | wind |
+|---|---|---|---|
+| 2 | 3.0e-12 | 4.2e-12 | 9.9e-11 |
+| 10 | 2.1e-12 | 6.1e-12 | 3.2e-10 |
+
+On 2 to 5 ranks the test sets `panel_edge_treatment` to `none`. With the
+`remapping` of the example, GungHo stops in its first time step on 2 or 3 ranks
+("The Watkins algorithm failed"). It does so on the CPU as well, and without any
+of the changes for GPUs. 1 and 6 ranks are fine. Do not compare times of such a
+run with those of others.
+
+The build fetches a description of settings from the public JULES repository on
+GitHub, so it needs internet access.
+
+The script then prints how many loops one time step launches on the GPU. Then
+it builds GungHo with full optimisation (`PROFILE=production`) and times it on
+C48 and C96 (`GUNGHO_SIZES`), on the CPU (`CPU_RANKS`) and on the GPU. The time
+step gets shorter as the mesh gets finer. The first three steps are left out of
+the times.
+
+GungHo runs with managed memory (`dc_managed`). `dc` does not work for it yet,
+because code of lfric_apps outside the PSy-layer does not copy its fields. About
+a third of its kernels, and all sums over fields, still run on the CPU, so
+memory moves between the CPU and the GPU in every time step. The build logs
+(`model-gungho-*.log`) list these kernels ("CPU kernel").
+
+XIOS is not needed. With `NO_XIOS=1` the `lfric-xios` component is built with
+the modules in `components/lfric-xios/stand-in` in place of the library. Such a
+program runs with `use_xios_io=.false.` and stops if it is asked to read or
+write through XIOS. No module files of a real XIOS may be in a directory that
+`FFLAGS` names.
+
 ## Using `do concurrent` in an application
 
 Set `LFRIC_OFFLOAD_DIRECTIVES` to `dc` and use the `gpu` optimisation script:

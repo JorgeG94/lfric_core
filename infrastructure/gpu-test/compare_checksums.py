@@ -14,6 +14,7 @@ import math
 import struct
 import sys
 
+# Used if no other tolerance follows the two files on the command line.
 TOLERANCE = 1.0e-12
 
 
@@ -34,12 +35,13 @@ def read(path):
 def main():
     """ Prints each difference and fails if any is too large. """
     expected, found = read(sys.argv[1]), read(sys.argv[2])
+    tolerance = float(sys.argv[3]) if len(sys.argv) > 3 else TOLERANCE
     passed = bool(expected) and expected.keys() == found.keys()
     for name in expected.keys() & found.keys():
         first, second = expected[name], found[name]
         difference = abs(second - first) / abs(first) if first else abs(second)
         # Written so that NaN fails.
-        passed = passed and math.isfinite(first) and difference <= TOLERANCE
+        passed = passed and math.isfinite(first) and difference <= tolerance
         print(f"{name}: CPU {first!r}, GPU {second!r}, "
               f"relative difference {difference:.1e}")
     print("PASS" if passed else "FAIL")

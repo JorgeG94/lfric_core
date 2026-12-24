@@ -4,30 +4,36 @@
 # under which the code may be used.
 ##############################################################################
 """
-Prints the time that simple_diffusion takes for one time step, from the times
-that LFRic puts at the start of each line of its log.
+Prints the time that a model takes for one time step, from the times that LFRic
+puts at the start of each line of its log.
+
+    step_time.py <log> [<text logged once per step> [<steps to leave out>]]
 """
 import datetime
 import re
 import statistics
 import sys
 
+# What simple_diffusion logs in each step.
+MARKER = "Calculating diffusion"
 # The first steps still copy tables to the GPU.
 SKIP = 10
 
 
 def main():
     """ Reads the log file named on the command line. """
+    marker = sys.argv[2] if len(sys.argv) > 2 else MARKER
+    skip = int(sys.argv[3]) if len(sys.argv) > 3 else SKIP
     starts = []
     with open(sys.argv[1], encoding="utf-8") as log:
         for line in log:
-            if "Calculating diffusion" in line:
+            if marker in line:
                 stamp = re.match(r"\d{14}\.\d{3}", line)[0]
                 starts.append(
                     datetime.datetime.strptime(stamp, "%Y%m%d%H%M%S.%f"))
-    if len(starts) < SKIP + 11:
+    if len(starts) < skip + 11:
         sys.exit("too few time steps")
-    starts = starts[SKIP:]
+    starts = starts[skip:]
     steps = len(starts) - 1
     # The clock has a resolution of 1 ms, so use the mean over many steps, and
     # those of tenths of the run to show how steady it is.
