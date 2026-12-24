@@ -21,6 +21,8 @@
 #   YAXT_DIR     an installed YAXT to use instead of building one
 #   YAXT_PATCH   set to 0 to build YAXT as shipped, with its slow GPU packing
 #   JOBS         parallel build jobs            (default: 8)
+#   MODEL_VARIANTS GPU builds of the model test   (default: dc; "dc acc" also
+#                runs OpenACC, which uses the same PSyclone script)
 #   CHECK_ON_CPU set to 1 to try the script with GNU compilers and no GPU
 ##############################################################################
 set -euo pipefail
@@ -36,6 +38,7 @@ RANKS=${RANKS:-2}
 JOBS=${JOBS:-8}
 CHECK_ON_CPU=${CHECK_ON_CPU:-0}
 YAXT_PATCH=${YAXT_PATCH:-1}
+MODEL_VARIANTS=${MODEL_VARIANTS:-dc}
 
 YAXT_VERSION=0.12.2.2
 YAXT_URL=https://github.com/pism/yaxt-mirror/archive/v$YAXT_VERSION.tar.gz
@@ -146,7 +149,7 @@ halo_test() {
 
 ##############################################################################
 build_model() {
-  local name=$1 script=$2 offload=$3
+  local name=$1 script=$2 offload=$3 extra_ldflags=${4:-}
   # The directives setting changes flags as well as source, so start afresh.
   rm -rf "$WORK/model-$name" "$WORK/model-$name-bin"
   (cd "$CORE/applications/simple_diffusion" &&
@@ -155,7 +158,7 @@ build_model() {
             WORKING_DIR="$WORK/model-$name" BIN_DIR="$WORK/model-$name-bin" \
             PSYCLONE_TRANSFORMATION=$script LFRIC_OFFLOAD_DIRECTIVES=$offload \
             FFLAGS="-I$YAXT_DIR/include $(nf-config --fflags) ${GPU_ARCH:+-gpu=$GPU_ARCH}" \
-            LDFLAGS="-L$YAXT_DIR/lib -Wl,-rpath,$YAXT_DIR/lib $(nf-config --flibs) ${GPU_ARCH:+-gpu=$GPU_ARCH}" &&
+            LDFLAGS="-L$YAXT_DIR/lib -Wl,-rpath,$YAXT_DIR/lib $(nf-config --flibs) ${GPU_ARCH:+-gpu=$GPU_ARCH} $extra_ldflags" &&
      logged "$WORK/model-$name.log" make -j "$JOBS" build)
 }
 
@@ -171,10 +174,14 @@ run_model() {
          -e "s/coord_system=.*/coord_system='xyz'/" "$dir/configuration.nml"
   # One thread, so that the random initial field is the same in every run.
   # NVCOMPILER_ACC_NOTIFY=1 logs every loop that is launched on the GPU.
+  local t0 t1
+  t0=$(date +%s.%N)
   (cd "$dir" &&
      export OMP_NUM_THREADS=1 NVCOMPILER_ACC_NOTIFY=1 &&
      logged "$WORK/model-$name-run.log" $MPIRUN -n 1 \
        "$WORK/model-$name-bin/simple_diffusion" configuration.nml)
+  t1=$(date +%s.%N)
+  printf '  %s run: %.2f s\n' "$name" "$(echo "$t1 - $t0" | bc)"
 }
 
 model_test() {
@@ -182,21 +189,26 @@ model_test() {
   need psyclone "Install PSyclone 3.3.1."
   need rose_picker "Install rose-picker."
   need nf-config "Load NetCDF-Fortran built with the same compiler."
-  echo "Building simple_diffusion for the CPU, then with 'do concurrent'"
-  build_model cpu nci-gadi ""
-  build_model dc gpu dc
-  echo "Running both"
+  local v launches
+  echo "Building simple_diffusion for the CPU, then for the GPU: $MODEL_VARIANTS"
+  # YAXT is built with OpenACC, so the CPU build links its runtime too. The
+  # model code itself is still compiled without any offload.
+  build_model cpu nci-gadi "" "${ACC[0]:-}"
+  for v in $MODEL_VARIANTS; do build_model "$v" gpu "$v"; done
+  echo "Running"
   run_model cpu
-  run_model dc
-  echo "--------------------------------------------------------------------"
-  if [ "$CHECK_ON_CPU" != 1 ]; then
-    local launches
-    launches=$(grep -c "launch CUDA kernel" "$WORK/model-dc-run.log" || true)
-    echo "Loops launched on the GPU: $launches"
-    [ "$launches" -gt 0 ] || die "nothing ran on the GPU"
-  fi
-  python3 -I "$HERE/compare_checksums.py" \
-    "$WORK"/model-{cpu,dc}-run/simple_diffusion-checksums.txt
+  for v in $MODEL_VARIANTS; do run_model "$v"; done
+  for v in $MODEL_VARIANTS; do
+    echo "--------------------------------------------------------------------"
+    echo "$v against the CPU"
+    if [ "$CHECK_ON_CPU" != 1 ]; then
+      launches=$(grep -c "launch CUDA kernel" "$WORK/model-$v-run.log" || true)
+      echo "Loops launched on the GPU: $launches"
+      [ "$launches" -gt 0 ] || die "nothing ran on the GPU"
+    fi
+    python3 -I "$HERE/compare_checksums.py" \
+      "$WORK"/model-{cpu,$v}-run/simple_diffusion-checksums.txt
+  done
 }
 
 ##############################################################################

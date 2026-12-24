@@ -61,6 +61,31 @@ environment of their own, which has no compilers to get in the way:
     ./lfric-tools/bin/pip install psyclone==3.3.1
     export PATH=$PWD/lfric-tools/bin:$PATH
 
+rose-picker is not on PyPI. Without conda, install it from its repository:
+
+    python3 -m venv ./lfric-tools
+    ./lfric-tools/bin/pip install psyclone==3.3.1 jinja2 \
+        git+https://github.com/MetOffice/rose_picker@2026.11.1
+
+`MODEL_VARIANTS="dc acc"` also builds and runs the model with OpenACC, which
+uses the same PSyclone script, and compares it with the CPU in the same way.
+That tells a problem with `do concurrent` from one with the GPU in general.
+
+YAXT is built with OpenACC, so the CPU build of the model links the OpenACC
+runtime as well. The model code in that build is compiled without offload.
+
+nvfortran 26.9 builds a wrong table of type-bound procedures for
+`local_mesh_collection_type`: the two bindings after its generic pointed at
+procedures of `global_mesh_collection_type`, so the model crashed at start-up
+when a temporary of the type was finalised. The generic now comes after the
+last specific binding, which avoids it. `nvfortran_binding_table.f90` is a
+small reproducer; 26.5 is not affected.
+
+On one V100, with nvfortran 26.9 (`GPU_ARCH=cc70`), the `dc` and `acc` builds
+both launched 1213 loops on the GPU and matched the CPU to a relative
+difference of 1.2e-14. The runs took 1.9 s (CPU), 2.7 s (`dc`) and 2.6 s
+(`acc`); the C24 mesh is too small for the GPU to pay off.
+
 ## Using `do concurrent` in an application
 
 Set `LFRIC_OFFLOAD_DIRECTIVES` to `dc` and use the `gpu` optimisation script:
