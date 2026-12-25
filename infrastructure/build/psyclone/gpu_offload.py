@@ -64,9 +64,12 @@ from psyclone.domain.lfric import LFRicConstants
 from psyclone.domain.lfric.lfric_builtins import LFRicBuiltIn
 from psyclone.domain.lfric.transformations import (
     LFRicRedundantComputationTrans)
+from psyclone.errors import GenerationError, InternalError
 from psyclone.psyGen import CodedKern
 from psyclone.psyir.nodes import (
-    CodeBlock, Container, Directive, IntrinsicCall, Loop, Routine)
+    ArrayReference, Assignment, CodeBlock, Container, Directive, IntrinsicCall,
+    Literal, Loop, Reference, Routine)
+from psyclone.psyir.symbols import ArrayType, DataSymbol, ScalarType
 from psyclone.psyir.transformations import (
     ACCKernelsTrans, ACCLoopTrans, DotProduct2CodeTrans, InlineTrans,
     Matmul2CodeTrans, OMPDeclareTargetTrans, OMPParallelTrans,
@@ -74,6 +77,7 @@ from psyclone.psyir.transformations import (
 from psyclone.transformations import (
     ACCParallelTrans, ACCRoutineTrans, LFRicColourTrans, LFRicOMPLoopTrans,
     OMPLoopTrans)
+from psyclone.version import __MAJOR__, __MINOR__
 try:
     from psyclone.psyir.transformations import (
         CopyRoutineToLocalContainerTrans as KernelModuleInlineTrans)
@@ -84,8 +88,9 @@ except ImportError:
 from device_data import DeviceDataTrans
 from do_concurrent import (
     DoConcurrentDirective, DoConcurrentTrans, MarkKernelPureTrans)
-from kernel_callees import KernelCalleesTrans, import_neighbours
+from kernel_callees import KernelCalleesTrans
 from kernel_pointers import RemovePointersTrans
+from module_variables import ModuleVariablesTrans, given_variables
 from work_arrays import WorkArrayTrans
 
 OFFLOAD_DIRECTIVES = os.getenv("LFRIC_OFFLOAD_DIRECTIVES", "none")
@@ -217,6 +222,81 @@ _SETTINGS = {
 
 
 # -----------------------------------------------------------------------------
+def _correct_depths(subroutine):
+    """
+    If a kernel has both a stencil whose depth is a variable and a loop into
+    the halo, PSyclone 3.3 declares the depth of the halo first in the PSy-layer
+    and passes the depth of the stencil first in the algorithm. Both are
+    integers, so nothing else notices. This changes what is passed.
+
+    :param subroutine: the invoke to correct.
+
+    """
+    # pylint: disable=protected-access
+    invoke = getattr(subroutine, "invoke", None)
+    if not invoke:
+        return
+    halo = invoke._alg_unique_halo_depth_args
+    stencil = invoke.stencil.unique_alg_vars
+    if not (halo and stencil):
+        return
+    if __MAJOR__ != 3 or __MINOR__ != 3:
+        raise InternalError(
+            f"The arguments of '{subroutine.name}' have to be corrected for "
+            f"PSyclone 3.3. Check whether this version still needs that")
+    places = [index for index, name in enumerate(invoke._alg_unique_args)
+              if name in halo or name in stencil]
+    names = halo + [name for name in stencil if name not in halo]
+    for index, name in zip(places, names):
+        invoke._alg_unique_args[index] = name
+
+
+# -----------------------------------------------------------------------------
+def _simplify_operands(call, routine):
+    """
+    PSyclone replaces MATMUL only if both operands are arrays, and neither is
+    also the result. This copies other operands to a local array first, if they
+    are the result or have the form REAL(array, kind=...).
+
+    :param call: a call of MATMUL.
+    :param routine: the routine that contains it.
+
+    """
+    statement = call.ancestor(Assignment)
+    if not statement or statement.rhs is not call:
+        return
+    for operand in call.arguments:
+        array, element = operand, None
+        if isinstance(operand, IntrinsicCall) and \
+                operand.intrinsic is IntrinsicCall.Intrinsic.REAL and \
+                operand.argument_names[1:] == ["kind"] and \
+                isinstance(operand.arguments[1], Reference):
+            array = operand.arguments[0]
+            element = ScalarType(ScalarType.Intrinsic.REAL,
+                                 operand.arguments[1].copy())
+        elif not isinstance(operand, Reference) or \
+                operand.symbol is not statement.lhs.symbol:
+            continue
+        if not isinstance(array, Reference) or \
+                not isinstance(array.datatype, ArrayType):
+            continue
+        shape = array.datatype.shape
+        if not all(isinstance(bounds, ArrayType.ArrayBounds) and
+                   isinstance(bounds.lower, Literal) and
+                   isinstance(bounds.upper, Literal) for bounds in shape):
+            continue
+        copy = routine.symbol_table.new_symbol(
+            "operand", symbol_type=DataSymbol, datatype=ArrayType(
+                element or array.datatype.elemental_type,
+                [(bounds.lower.copy(), bounds.upper.copy())
+                 for bounds in shape]))
+        whole = ArrayReference.create(copy, [":"] * len(shape))
+        operand.replace_with(whole)
+        statement.parent.addchild(
+            Assignment.create(whole.copy(), operand), statement.position)
+
+
+# -----------------------------------------------------------------------------
 def _replace_intrinsics(routine):
     """
     Replaces MATMUL and DOT_PRODUCT with loops, because nvfortran does not
@@ -225,12 +305,15 @@ def _replace_intrinsics(routine):
     :param routine: the routine to change.
 
     """
-    replacements = {
-        IntrinsicCall.Intrinsic.MATMUL: Matmul2CodeTrans(),
-        IntrinsicCall.Intrinsic.DOT_PRODUCT: DotProduct2CodeTrans()}
+    # DOT_PRODUCT goes first. PSyclone declares its loop variable in the routine
+    # without a look at the variables of inner scopes, where MATMUL's are.
     for call in routine.walk(IntrinsicCall):
-        if call.intrinsic in replacements:
-            replacements[call.intrinsic].apply(call)
+        if call.intrinsic is IntrinsicCall.Intrinsic.DOT_PRODUCT:
+            DotProduct2CodeTrans().apply(call)
+    for call in routine.walk(IntrinsicCall):
+        if call.intrinsic is IntrinsicCall.Intrinsic.MATMUL:
+            _simplify_operands(call, routine)
+            Matmul2CodeTrans().apply(call)
 
 
 def _colour_and_set_halos(subroutine):
@@ -291,6 +374,8 @@ class _ModuleState:
             if other.name == kern.name]
         self._callees_trans = callees_trans
         self._copied = callees_trans.copied.copy()
+        self._passed = callees_trans.variables and \
+            callees_trans.variables.passed.copy()
 
     def restore(self):
         """ Removes everything that was added since. """
@@ -303,6 +388,8 @@ class _ModuleState:
             kern.routine = routine
             kern._schedules = schedules
         self._callees_trans.copied = self._copied
+        if self._callees_trans.variables:
+            self._callees_trans.variables.passed = self._passed
 
 
 def _prepare_kernels(subroutine, backend, callees_trans):
@@ -327,7 +414,7 @@ def _prepare_kernels(subroutine, backend, callees_trans):
             try:
                 if not kern.module_inline:
                     for routine in kern.get_callees():
-                        import_neighbours(routine)
+                        callees_trans.before_copy(routine)
                 mod_inline_trans.apply(kern)
                 for routine in kern.get_callees():
                     callees_trans.apply(routine)
@@ -360,12 +447,16 @@ def trans(psyir):
         _simplify(routine)
         backend.prepare_routine(routine)
 
-    callees_trans = KernelCalleesTrans(prepare_routine)
+    # Only WorkArrayTrans can complete what this does to a kernel.
+    variables = ModuleVariablesTrans() \
+        if backend_class is _DoConcurrent else None
+    callees_trans = KernelCalleesTrans(prepare_routine, variables)
     cpu_region_trans = OMPParallelTrans()
     cpu_loop_trans = LFRicOMPLoopTrans()
 
     for subroutine in psyir.walk(Routine):
         print(f"Invoke '{subroutine.name}'")
+        _correct_depths(subroutine)
         _colour_and_set_halos(subroutine)
         on_cpu = _prepare_kernels(subroutine, backend, callees_trans)
 
@@ -383,6 +474,12 @@ def trans(psyir):
                     continue
                 except TransformationError as err:
                     print(f"CPU loop: {kernels} because: {err.value}")
+                    if any(given_variables(routine) for kern in loop.kernels()
+                           if not isinstance(kern, LFRicBuiltIn)
+                           for routine in kern.get_callees()):
+                        raise GenerationError(
+                            f"{kernels} were changed to run on the GPU, and "
+                            f"their loop cannot") from err
             if loop.ancestor(Directive):
                 # Already part of a parallel loop.
                 continue

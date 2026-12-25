@@ -80,11 +80,13 @@ from psyclone.psyir.symbols import (
     SymbolError,
     UnsupportedFortranType,
 )
+from psyclone.errors import GenerationError
 from psyclone.psyGen import Transformation
 from psyclone.psyir.backend.fortran import FortranWriter
 from psyclone.psyir.transformations import TransformationError
 
 from do_concurrent import DoConcurrentDirective, only_read
+from module_variables import copy_before_loop, given_variables
 
 _MODULE = "kernel_work_mod"
 
@@ -146,19 +148,19 @@ class WorkArrayNode(RegionDirective):
         """
         loop = directive.dir_body[0]
         table = self.ancestor(Routine).symbol_table
-        work = []
+        work, copies = [], []
         for call in loop.loop_body.walk(Call):
             if isinstance(call, IntrinsicCall):
                 continue
-            work += self._change_call(call, loop, table)
+            work += self._change_call(call, loop, table, copies)
         if not work:
-            return []
+            return copies
 
         integer = LFRicTypes("LFRicIntegerScalarDataType")
         batch = _shared_symbol(table, "work_batch", integer())
         first = _shared_symbol(table, "work_first", integer())
 
-        before = [
+        before = copies + [
             Call.create(_procedure(table, "work_count"),
                         [Reference(symbol), size.copy()])
             for symbol, size, _ in work]
@@ -190,13 +192,15 @@ class WorkArrayNode(RegionDirective):
                         [directive.detach()]), position)
         return before
 
-    def _change_call(self, call, loop, table):
+    def _change_call(self, call, loop, table, copies):
         """
         Makes a call use a version of the kernel without work arrays.
 
         :param call: a kernel call.
         :param loop: the loop over cells that contains the call.
         :param table: the symbol table of the invoke.
+        :param copies: statements to put before the loop nest. This adds \
+                       those that copy variables of modules.
 
         :returns: the memory that the kernel needs: a pointer for each array, \
                   the number of elements for one cell, and whether the cells \
@@ -206,40 +210,56 @@ class WorkArrayNode(RegionDirective):
         """
         try:
             kernel = _find_kernel(call)
+        except _Unsuitable as err:
+            if any(given_variables(routine) for routine in
+                   self.ancestor(Container).walk(Routine)):
+                # One of them may be the kernel, and be given nothing.
+                raise GenerationError(
+                    f"'{call.routine.name}' may use variables of modules, "
+                    f"but {err}") from err
+            print(f"Work arrays of '{call.routine.name}' stay: {err}")
+            return []
+        variables = given_variables(kernel)
+        try:
             if not _work_arrays(kernel):
-                return []
+                raise _Unsuitable("")
             step = loop.step_expr
             if not (isinstance(step, Literal) and step.value == "1"):
                 raise _Unsuitable("the step of the loop is not one")
             self._number_of_cells(loop)
+            arrays = _work_arrays(kernel)
         except _Unsuitable as err:
-            print(f"Work arrays of '{call.routine.name}' stay: {err}")
-            return []
+            if str(err):
+                print(f"Work arrays of '{call.routine.name}' stay: {err}")
+            arrays = []
 
         # Kernels are shared by the invokes of a module, so an array is moved
         # out of the kernel only if every call could provide it. That depends
         # on the call, so the version is named after the arrays it lacks.
         sizes = {}
-        for symbol in _work_arrays(kernel):
+        for symbol in arrays:
             try:
                 sizes[symbol.name] = _size(symbol, kernel, call, loop, table)
             except _Unsuitable as err:
                 print(f"Work array '{symbol.name}' of '{kernel.name}' stays: "
                       f"{err}")
-        if not sizes:
+        if not (sizes or variables):
             return []
         by_cell = _arrays_by_cell(kernel, list(sizes))
-        version = _kernel_version(kernel, list(sizes), by_cell)
+        version = _kernel_version(
+            kernel, list(sizes), by_cell,
+            [symbol.name for symbol, _, _ in variables])
 
         work = []
-        slot = BinaryOperation.create(
-            _ADD,
-            BinaryOperation.create(
-                _SUB, Reference(loop.variable),
-                Reference(_shared_symbol(
-                    table, "work_first",
-                    LFRicTypes("LFRicIntegerScalarDataType")()))),
-            _one())
+        if sizes:
+            slot = BinaryOperation.create(
+                _ADD,
+                BinaryOperation.create(
+                    _SUB, Reference(loop.variable),
+                    Reference(_shared_symbol(
+                        table, "work_first",
+                        LFRicTypes("LFRicIntegerScalarDataType")()))),
+                _one())
         if by_cell:
             call.addchild(Reference(_shared_symbol(
                 table, "work_batch",
@@ -252,8 +272,13 @@ class WorkArrayNode(RegionDirective):
             call.addchild(
                 Reference(symbol) if name in by_cell else
                 ArrayReference.create(symbol, [":", slot.copy()]))
+        for symbol, module, name in variables:
+            local, copy = copy_before_loop(symbol, module, name, table)
+            copies.append(copy)
+            call.addchild(Reference(local))
         call.routine.symbol = version
-        print(f"Moved out of '{kernel.name}': {', '.join(sizes)}")
+        print(f"Moved out of '{kernel.name}': "
+              f"{', '.join([*sizes, *(name for _, _, name in variables)])}")
         return work
 
     @staticmethod
@@ -329,7 +354,8 @@ def _find_kernel(call):
         raise _Unsuitable(f"its source is not known ({err})") from err
     for routine in candidates:
         _take_from_callees(routine)
-    if not any(_work_arrays(routine) for routine in candidates):
+    if not any(_work_arrays(routine) or given_variables(routine)
+               for routine in candidates):
         return candidates[0]
     if len(candidates) > 1:
         candidates = [routine for routine in candidates
@@ -1064,11 +1090,13 @@ def _store_by_cell(symbol, routine, cells, cell):
                 symbol, [Reference(cell)] + [":"] * dimensions))
 
 
-def _kernel_version(kernel, names, by_cell=()):
+def _kernel_version(kernel, names, by_cell=(), variables=()):
     """
     :param kernel: a kernel in the PSy-layer module.
     :param names: the work arrays that it should get as arguments.
     :param by_cell: those of them that hold all cells, for _store_by_cell.
+    :param variables: the local variables that stand for variables of a \
+                      module, which it should also get.
 
     :returns: the version of the kernel that does, which is created the first \
               time it is asked for.
@@ -1078,7 +1106,7 @@ def _kernel_version(kernel, names, by_cell=()):
     module = kernel.ancestor(Container)
     root = f"{kernel.name}_work"
     number = len(kernel.symbol_table.argument_list)
-    arguments = (_CELL_ARGUMENTS if by_cell else []) + names
+    arguments = (_CELL_ARGUMENTS if by_cell else []) + names + list(variables)
     for routine in module.walk(Routine):
         if (routine.name.startswith(root) and arguments ==
                 [arg.name for arg in
@@ -1102,6 +1130,10 @@ def _kernel_version(kernel, names, by_cell=()):
         symbol = table.lookup(name)
         symbol.interface = ArgumentInterface(
             ArgumentInterface.Access.READWRITE)
+        table.append_argument(symbol)
+    for name in variables:
+        symbol = table.lookup(name)
+        symbol.interface = ArgumentInterface(ArgumentInterface.Access.READ)
         table.append_argument(symbol)
     for name in by_cell:
         symbol = table.lookup(name)

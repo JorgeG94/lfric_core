@@ -24,6 +24,7 @@ from psyclone.psyir.nodes import (
     Container,
     IntrinsicCall,
     OMPDeclareTargetDirective,
+    Reference,
     Routine,
 )
 from psyclone.psyir.symbols import (
@@ -38,6 +39,8 @@ from psyclone.psyir.symbols import (
     UnsupportedFortranType,
 )
 from psyclone.psyir.transformations import TransformationError
+
+from module_variables import find_definition
 
 
 def _is_available_on_device(self, device_string=""):
@@ -129,6 +132,32 @@ def _find_arrays(routine):
             symbol, [index.detach() for index in call.arguments[:]]))
 
 
+def _find_types(routine):
+    """
+    PSyclone knows little about what a routine imports. It needs to know the
+    parameters: they can be used on the GPU, and to replace MATMUL it needs
+    their type. This looks them up.
+
+    :param routine: the routine to correct.
+
+    """
+    for ref in routine.walk(Reference):
+        symbol = ref.symbol
+        if not symbol.is_import or isinstance(symbol, RoutineSymbol) or \
+                isinstance(symbol, DataSymbol) and (
+                    symbol.is_constant or
+                    not isinstance(symbol.datatype, UnresolvedType)):
+            continue
+        original = find_definition(symbol, routine)
+        if not isinstance(original, DataSymbol) or not original.is_constant:
+            continue
+        if not isinstance(symbol, DataSymbol):
+            symbol.specialise(DataSymbol, datatype=UnresolvedType())
+        symbol.datatype = original.datatype
+        symbol.initial_value = original.initial_value.copy()
+        symbol.is_constant = True
+
+
 def import_neighbours(routine):
     """
     A copy of a routine in another module no longer sees the other routines of
@@ -175,12 +204,16 @@ class KernelCalleesTrans:
     for the GPU, starting with those that call no others.
     """
 
-    def __init__(self, prepare):
+    def __init__(self, prepare, variables=None):
         """
         :param prepare: a function that prepares a routine for the GPU, or \
             raises a TransformationError.
+        :param variables: makes variables of modules into arguments, or None \
+            to refuse routines that use them.
+        :type variables: Optional[ModuleVariablesTrans]
         """
         self._prepare = prepare
+        self.variables = variables
         self._inline = KernelModuleInlineTrans()
         # The routines that were copied, and the modules they came from.
         self.copied = {}
@@ -197,6 +230,7 @@ class KernelCalleesTrans:
         callers = (*callers, routine.name.lower())
         module = routine.ancestor(Container)
         _find_arrays(routine)
+        _find_types(routine)
         # The calls are looked up every time, because a change to one can
         # change others.
         for index in range(len(_calls(routine))):
@@ -213,6 +247,17 @@ class KernelCalleesTrans:
             if isinstance(symbol, GenericInterfaceSymbol):
                 symbol.is_pure = all(
                     callee.symbol.is_pure for callee in call.get_callees())
+        if self.variables:
+            self.variables.apply(routine, is_kernel=len(callers) == 1)
+
+    def before_copy(self, routine):
+        """
+        :param routine: a routine that is about to be copied, in its own \
+            module.
+        """
+        import_neighbours(routine)
+        if self.variables:
+            self.variables.import_own(routine)
 
     def _callees_here(self, call, module):
         """
@@ -245,7 +290,7 @@ class KernelCalleesTrans:
         callees = self._find(call)
         original = callees[0].ancestor(Container)
         for callee in callees:
-            import_neighbours(callee)
+            self.before_copy(callee)
         self._inline.apply(call)
         self.copied[name.lower()] = source
         # PSyclone makes the name of an interface private where it comes from.

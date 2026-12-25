@@ -42,13 +42,14 @@ implicit none
 private
 
 ! ---------------------------------------------------------------------------- !
-! Private matrices or values
+! Matrices or values, to be changed only by this module. They are public so that
+! PSyclone can give their values to kernels that run on a GPU.
 ! ---------------------------------------------------------------------------- !
-real(kind=r_def)    :: chi2xyz_rot_mat(3,3)
-real(kind=r_def)    :: xyz2chi_rot_mat(3,3)
-real(kind=r_def)    :: stretch_factor
-logical(kind=l_def) :: to_rotate
-logical(kind=l_def) :: to_stretch
+real(kind=r_def),    public :: chi2xyz_rot_mat(3,3)
+real(kind=r_def),    public :: xyz2chi_rot_mat(3,3)
+real(kind=r_def),    public :: stretch_factor
+logical(kind=l_def), public :: to_rotate
+logical(kind=l_def), public :: to_stretch
 
 ! ---------------------------------------------------------------------------- !
 ! Public subroutines
