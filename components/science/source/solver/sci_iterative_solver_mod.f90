@@ -918,7 +918,7 @@ contains
     allocate(v(self%gcrk))
 
     do iv = 1, self%gcrk
-      allocate(v(iv)%vt, source=x)
+      call x%duplicate(v(iv)%vt)
     end do
 
     allocate( h(self%gcrk+1, self%gcrk) )
@@ -1151,8 +1151,8 @@ contains
     allocate(Pv(self%gcrk))
 
     do iv = 1, self%gcrk
-      allocate(Pv(iv)%vt, source=x)
-      allocate(v(iv)%vt, source=x)
+      call x%duplicate(Pv(iv)%vt)
+      call x%duplicate(v(iv)%vt)
     end do
 
     call v(1)%vt%copy(s)
@@ -1382,8 +1382,8 @@ contains
     allocate(Pv(self%gcrk))
 
     do iv = 1, self%gcrk
-      allocate(Pv(iv)%vt, source=x)
-      allocate(v(iv)%vt, source=x)
+      call x%duplicate(Pv(iv)%vt)
+      call x%duplicate(v(iv)%vt)
     end do
 
     ! initialisation complete, lets go to work.
@@ -1563,8 +1563,8 @@ contains
     allocate(Pv(self%gcrk))
 
     do iv = 1, self%gcrk
-      allocate(Pv(iv)%vt, source=x)
-      allocate(v(iv)%vt, source=x)
+      call x%duplicate(Pv(iv)%vt)
+      call x%duplicate(v(iv)%vt)
     end do
 
     converged(:)=.false.
