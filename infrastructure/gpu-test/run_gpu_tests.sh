@@ -37,7 +37,7 @@
 #   CPU_RANKS    ranks of the CPU runs, for speed (default: "1 6"). Each must be
 #                1, 2, 3 or a multiple of 6. Include one that fills the CPUs.
 #   APPS         a copy of lfric_apps, for gungho (default: next to lfric_core)
-#   GUNGHO_VARIANTS GPU builds of GungHo         (default: dc_managed)
+#   GUNGHO_VARIANTS GPU builds of GungHo         (default: "dc dc_managed")
 #   GUNGHO_SIZES cells along a cube edge to time GungHo with, multiples of 8
 #                (default: "48 96"). Set to "" to only compare the answers.
 #   GUNGHO_LEVELS number of levels, for the same (default: 30)
@@ -67,7 +67,7 @@ SPEED_LEVELS=${SPEED_LEVELS:-70}
 SPEED_STEPS=${SPEED_STEPS:-100}
 CPU_RANKS=${CPU_RANKS:-1 6}
 APPS=${APPS:-$CORE/../lfric_apps}
-GUNGHO_VARIANTS=${GUNGHO_VARIANTS:-dc_managed}
+GUNGHO_VARIANTS=${GUNGHO_VARIANTS:-dc dc_managed}
 GUNGHO_SIZES=${GUNGHO_SIZES-48 96}
 GUNGHO_LEVELS=${GUNGHO_LEVELS:-30}
 GUNGHO_STEPS=${GUNGHO_STEPS:-20}
@@ -259,6 +259,17 @@ gpu_events() {
     END { print loops+0, up+0, up_bytes+0, down+0, down_bytes+0 }' "$1"
 }
 
+# print_step <steps> <events of a run> <events of one with that many more steps>
+print_step() {
+  echo "$1 $2 $3" | awk '{
+    printf "    each time step, all ranks together:\n"
+    printf "      loops launched on the GPU %8.1f\n", ($7 - $2) / $1
+    printf "      copies to the GPU         %8.1f, %.0f bytes\n", \
+           ($8 - $3) / $1, ($9 - $4) / $1
+    printf "      copies back to the CPU    %8.1f, %.0f bytes\n", \
+           ($10 - $5) / $1, ($11 - $6) / $1 }'
+}
+
 # Two short runs of different length tell what one more time step costs.
 report_step() {
   local build=$1 ranks=$2 run=$1-$2-step; shift 2
@@ -268,13 +279,7 @@ report_step() {
   short=$(gpu_events "$WORK/run-$run-10.log")
   long=$(gpu_events "$WORK/run-$run-20.log")
   [ "${short%% *}" -gt 0 ] || die "nothing ran on the GPU"
-  echo "$short $long" | awk '{
-    printf "    each time step, all ranks together:\n"
-    printf "      loops launched on the GPU %8.1f\n", ($6 - $1) / 10
-    printf "      copies to the GPU         %8.1f, %.0f bytes\n", \
-           ($7 - $2) / 10, ($8 - $3) / 10
-    printf "      copies back to the CPU    %8.1f, %.0f bytes\n", \
-           ($9 - $4) / 10, ($10 - $5) / 10 }'
+  print_step 10 "$short" "$long"
 }
 
 # The totals that device_data_mod logs. Lines of several ranks may be mixed.
@@ -531,11 +536,13 @@ gungho_test() {
          "GIT_CONFIG_KEY_$n=url.https://github.com/.insteadOf" \
          "GIT_CONFIG_VALUE_$n=git@github.com:"
   local app=$APPS/applications/gungho_model
-  local v ranks size name before after failed=0
+  local v offload ranks size name before after failed=0
   echo "Building GungHo for the CPU, then for the GPU: $GUNGHO_VARIANTS"
   build_model gungho-cpu cpu none "${ACC[0]:-}" "$GUNGHO_PROFILE" "$app"
   for v in $GUNGHO_VARIANTS; do
-    build_model "gungho-$v" gpu "$v" "" "$GUNGHO_PROFILE" "$app"
+    offload=$v
+    [ "$CHECK_ON_CPU$v" != 1dc ] || offload=dc_emulated
+    build_model "gungho-$v" gpu "$offload" "" "$GUNGHO_PROFILE" "$app"
   done
   echo "===================================================================="
   echo "Baroclinic wave on C16 with 30 levels, 10 time steps"
@@ -545,19 +552,22 @@ gungho_test() {
     for v in $GUNGHO_VARIANTS; do
       echo "$v, $ranks rank(s)"
       run_gungho "gungho-$v" "$ranks" 16 30 10 "$v-$ranks" || continue
+      report_totals "gungho-$v-$ranks"
       compare_gungho "cpu-$ranks" "$v-$ranks" "$GUNGHO_TOLERANCE" || failed=1
     done
   done
   if [ "$CHECK_ON_CPU" != 1 ]; then
     for v in $GUNGHO_VARIANTS; do
-      # Two runs of different length tell what one more time step launches.
-      run_gungho "gungho-$v" 1 16 30 2 "$v-loops-2" NVCOMPILER_ACC_NOTIFY=1 &&
-        run_gungho "gungho-$v" 1 16 30 3 "$v-loops-3" NVCOMPILER_ACC_NOTIFY=1 ||
+      # Two runs of different length tell what one more time step does.
+      run_gungho "gungho-$v" 1 16 30 2 "$v-step-2" NVCOMPILER_ACC_NOTIFY=3 &&
+        run_gungho "gungho-$v" 1 16 30 3 "$v-step-3" NVCOMPILER_ACC_NOTIFY=3 ||
         continue
-      before=$(grep -c "launch CUDA kernel" "$WORK/run-gungho-$v-loops-2.log" || true)
-      after=$(grep -c "launch CUDA kernel" "$WORK/run-gungho-$v-loops-3.log" || true)
-      echo "$v: $((after - before)) loops on the GPU in one time step"
-      [ "$after" -gt "$before" ] || { echo "nothing ran on the GPU"; failed=1; }
+      before=$(gpu_events "$WORK/run-gungho-$v-step-2.log")
+      after=$(gpu_events "$WORK/run-gungho-$v-step-3.log")
+      echo "$v, one rank"
+      print_step 1 "$before" "$after"
+      [ "${after%% *}" -gt "${before%% *}" ] ||
+        { echo "nothing ran on the GPU"; failed=1; }
     done
   fi
   [ "$failed" = 0 ] || die "at least one run failed or differs from the CPU"
@@ -567,7 +577,10 @@ gungho_test() {
   build_mesh_generator
   build_model gungho-cpu-fast cpu none "${ACC[0]:-}" production "$app"
   for v in $GUNGHO_VARIANTS; do
-    build_model "gungho-$v-fast" gpu "$v" "" production "$app"
+    offload=$v
+    # Without a GPU this only checks the script, so leave the emulation out.
+    [ "$CHECK_ON_CPU$v" != 1dc ] || offload=dc_managed
+    build_model "gungho-$v-fast" gpu "$offload" "" production "$app"
   done
   for size in $GUNGHO_SIZES; do
     [ $((size % 8)) = 0 ] || die "$size in GUNGHO_SIZES is not a multiple of 8"

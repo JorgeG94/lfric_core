@@ -171,6 +171,11 @@ runs, C16, one rank, GFortran, without and with fused multiply-add
 | 2 | 3.0e-12 | 4.2e-12 | 9.9e-11 |
 | 10 | 2.1e-12 | 6.1e-12 | 3.2e-10 |
 
+The GPU version compiled by GFortran differs from the CPU version by up to
+4e-11, because `matmul` is replaced by loops. Without a GPU, `dc_emulated` and
+`dc_managed` run the same code, one with separate memory and one without, and
+their answers are identical. A difference between them means a missing copy.
+
 On 2 to 5 ranks the test sets `panel_edge_treatment` to `none`. With the
 `remapping` of the example, GungHo stops in its first time step on 2 or 3 ranks
 ("The Watkins algorithm failed"). It does so on the CPU as well, and without any
@@ -187,12 +192,15 @@ C48 and C96 (`GUNGHO_SIZES`), on the CPU (`CPU_RANKS`) and on the GPU. The time
 step gets shorter as the mesh gets finer. The first three steps are left out of
 the times.
 
-GungHo runs with managed memory (`dc_managed`). `dc` does not work for it yet,
-because hand-written loops in lfric_apps do not copy their fields. About a third
-of its kernels stay on the CPU, most of which only run at the start; the build
-logs (`model-gungho-*.log`) list them ("CPU kernel").
+Both the version with explicit copies (`dc`) and the one with managed memory
+(`dc_managed`) are built. `dc` has not run on a GPU yet. In a check without one,
+a time step copies no field. Some small tables, 0.05 MB in all on C16, are
+allocated in every step and so are copied every time.
 
-At afbab90 on V100s with nvfortran 26.9, the C16 answers agree with the CPU to
+59 of about 315 kernels stay on the CPU. None of them runs in a time step of
+this example. The build logs (`model-gungho-*.log`) list them ("CPU kernel").
+
+Before explicit copies, at afbab90 on V100s with nvfortran 26.9, the C16 answers agree with the CPU to
 1.8e-11 (one rank) and 6.8e-11 (two ranks), and a time step launches 3197 loops
 on the GPU. Milliseconds per step, 30 levels:
 
@@ -231,13 +239,18 @@ Limits at present:
 
 - `acc` and `omp` still use managed memory.
 - Fields that are read or written outside the PSy-layer need a call before or
-  after. This is done for lfric_core and not yet for lfric_apps.
+  after. This is done for lfric_core and for GungHo in lfric_apps, not for the
+  physics.
 - With `acc` and `omp`, sums over a field (inner products, for example) are done
   on the CPU. With `do concurrent` they run on the GPU.
 - `acc` and `omp` do not move work arrays (see below).
-- A kernel stays on the CPU, where it uses OpenMP threads, if it or a routine
-  that it calls uses variables of a module, or if PSyclone cannot analyse it.
-  The build log gives the reason ("CPU kernel").
+- With `acc` and `omp`, a kernel stays on the CPU, where it uses OpenMP threads,
+  if it or a routine that it calls uses variables of a module. With any backend
+  it does if PSyclone cannot analyse it. The build log gives the reason ("CPU
+  kernel").
+- PSyclone looks up the variables in the generated namelist modules, so an
+  application's makefile has to generate those before it runs PSyclone, as the
+  one of `gungho_model` does.
 
 ## How the data gets to the GPU
 
@@ -267,6 +280,18 @@ puts in the PSy-layer:
   because "do concurrent" does not allow it (`kernel_pointers.py`).
 - `matmul` and `dot_product` become loops.
 - Work arrays become arguments, as the next section explains.
+- With `do concurrent`, so do variables of modules, such as the settings of a
+  namelist (`module_variables.py`). The PSy-layer copies the variable just
+  before the loop and passes the copy. The variable has to be public, and a
+  number, a logical or an array of fixed size.
+
+One correction is not about GPUs. If a kernel has a stencil whose depth is a
+variable and also a loop into the halo, PSyclone 3.3 passes these two depths in
+one order and declares them in the other. Both are integers, so the compiler
+does not notice. `gpu_offload.py` puts them in the right order, and stops with
+an error for other versions of PSyclone, until somebody has checked them.
+GungHo's `panel_edge_remap_kernel_type` is such a kernel. The CPU build uses
+the hand-written loop instead (`loops_on_gpu` in `device_data_mod`).
 
 ## Work arrays of kernels
 

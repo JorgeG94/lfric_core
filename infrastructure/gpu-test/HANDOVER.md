@@ -11,12 +11,14 @@ out how to give the work back to the Met Office.
 
 | repository | branch | what it has |
 |---|---|---|
-| `JorgeG94/lfric_core` | `feat/gpu-work-array-layout` | everything; start here |
-| `JorgeG94/lfric_apps` | `feat/gpu-optimisation-scripts` | `optimisation/gpu` for `gungho_model` and `solver` |
+| `JorgeG94/lfric_core` | `feat/gungho-explicit-copies` | everything; start here |
+| `JorgeG94/lfric_apps` | `feat/gungho-explicit-copies` | everything; the two belong together |
 
 There are no pull requests. In lfric_core these branches are stages of the same
 line of work, all contained in the one above: `feat/do-concurrent-gpu-backend`,
-`feat/gpu-kernels-with-helpers`, `feat/gungho-gpu-test`. Leave
+`feat/gpu-kernels-with-helpers`, `feat/gungho-gpu-test`,
+`feat/gpu-work-array-layout`. In lfric_apps it is
+`feat/gpu-optimisation-scripts`. Leave
 `fix/diffusion-kernel-automatic-arrays` unmerged: it takes the work array out of
 a kernel by hand, and the original kernel is the test for `work_arrays.py`. Its
 times, 2.7 ms (C96) and 9.5 ms (C192), are the ones to aim for.
@@ -35,7 +37,7 @@ The work started from lfric_core 2516ccb and lfric_apps 1bcef220. PSyclone is
 
 ## What works
 
-Tested on two V100s with nvfortran 26.9, at afbab90:
+Tested on two V100s with nvfortran 26.9, at afbab90 (the older branches):
 
 - `data`, `model`, `speed` and `gungho` pass. `halo` last ran at an earlier
   commit, and `model` on two ranks uses the same exchange.
@@ -46,87 +48,83 @@ Tested on two V100s with nvfortran 26.9, at afbab90:
   (`dc_managed`), but one V100 takes three times as long as 18 CPU cores (6.8 s
   against 2.3 s per step on C96).
 
-## Why GungHo is slow
+## What is new, and only tested without a GPU
 
-Nobody has profiled it yet. What points at managed memory:
+The V100s went down on 2026-12-25. Everything in this section was written after
+that and has only been built with GFortran.
 
-- `simple_diffusion` on C192 takes 155 ms with `dc_managed` and 13 ms with `dc`,
-  from the same kernels.
-- With managed memory `device_is_mapped` is false, so `halo_comms_mod` exchanges
-  halos on the CPU, and the pages of each field move there and back.
-- The hand-written loops listed below also run on the CPU.
-- C96 takes 3.9 times as long as C48, with 4 times the columns. So the time goes
-  into work or data that grows with the mesh, not into launching 3197 loops.
+GungHo now makes its copies explicitly. With `dc_emulated`, which gives the "GPU"
+its own memory, C16 gives the same bits as with `dc_managed`, where a copy cannot
+be missing: 2 steps on 1 and 6 ranks, 10 steps on 2 ranks. Both agree with the
+CPU to 4e-11.
 
-Profile one C96 step first (`nsys profile --stats=true
---cuda-um-gpu-page-faults=true --cuda-um-cpu-page-faults=true`), to see how much
-is data movement and which kernels dominate.
+A time step on C16 copied 82 MB before and copies 0.05 MB now.
+
+- The hand-written loops of lfric_apps copy the fields that they use.
+- The iterative solver cloned its fields with `allocate(..., source=x)`, which
+  creates them on the CPU only. So 16 MB per step went to the GPU for values that
+  are overwritten at once. It uses `duplicate` now. The answers of the CPU build
+  are unchanged.
+- Three things still copied fields in every time step (364 copies and 65 MB on
+  C16). They run on the GPU now:
+  - *Remapping at the edges of the cube's faces*: PSyclone generates the loop in
+    a GPU build. PSyclone 3.3 mixes up two of its arguments, see "What is changed
+    in kernels" in README.md. The CPU build keeps the hand-written loop.
+  - *The two Helmholtz operators*: PSyclone cannot give a kernel the numbers of
+    the neighbouring cells, which is why these loops were written by hand. Now a
+    field holds them (`get_cell_neighbours` in `solver_constants_mod`), and two
+    small kernels (`*_operator_cells_kernel_mod`) read them and call the original
+    ones. The CPU build uses these too, and gives the same bits as before.
+  - *`dg_convert_hdiv_native_kernel`*, which reads variables of
+    `sci_chi_transform_mod`.
+- Kernels can use variables of modules (`module_variables.py`). With that, 59
+  kernels stay on the CPU, and it was 109.
+- `gungho_model` and `solver` generate their namelist modules before they run
+  PSyclone. In a fresh build it could not look into them before.
 
 ## Next steps, in order
 
-### 1. Explicit copies for GungHo
+### 1. Run GungHo on the GPU with explicit copies
 
-This is the step most likely to make GungHo fast. Everything that PSyclone
-generates makes its copies already. Hand-written loops do not. Only three files
-of lfric_apps, in `science/gungho/source`, have such loops:
+    APPS=<lfric_apps> CPU_RANKS="6 18" run_gpu_tests.sh data
+    APPS=<lfric_apps> CPU_RANKS="6 18" run_gpu_tests.sh model
+    APPS=<lfric_apps> CPU_RANKS="6 18" run_gpu_tests.sh gungho
 
-| file | routines |
-|---|---|
-| `psy/psykal_lite_transport_mod.F90` | all 7: panel edge remapping, extended mesh, `invoke_deep_*`, halo masks |
-| `psy/psykal_lite_mod.F90` | the 2 Helmholtz operators; restriction, prolongation, nudging and convolution between meshes |
-| `orography/assign_orography_field_mod.F90` | `assign_orography_field`, 2 loops that set the coordinates |
+`gungho` builds and compares `dc` and `dc_managed`, prints how much a time step
+copies, and times both on C48 and C96. For each kernel that nvfortran refuses,
+look first at what is new: extra arguments that hold variables of modules
+(`..._copy` in the PSy-layer), and kernels that were on the CPU until now.
 
-First make the answers right: call `update_host()` on the proxy of each field
-that a loop reads or writes, before the loop, and `update_device()` on each one
-that it changes, after it. See, in lfric_core,
-`components/science/source/psy/sci_psykal_light_mod.f90`. For the `local_stencil` of an operator, call
-`device_to_host(device_array(...))` and `host_to_device(device_array(...))`.
+The numbers to compare with, from before this, are in README.md: 6804 ms per
+step on C96 with managed memory, against 2278 ms on 18 CPU cores.
 
-Then move the loops that run in every step to the GPU, or each one costs two
-copies of its fields: panel edge remapping and `invoke_deep_*`. The Helmholtz operator is only
-recomputed at intervals of `reference_reset_time`; in the baroclinic wave example
-that is `invoke_helmholtz_operator_kernel_type`.
+If the answers differ in `dc` but not in `dc_managed`, a copy is missing.
+`dc_emulated` finds those with GFortran:
 
-`dc_emulated` finds missing copies with gfortran and no GPU, and the answers are
-then identical to the CPU's, not just close:
-
-    CHECK_ON_CPU=1 MODEL_RANKS=1 GUNGHO_SIZES="" GUNGHO_VARIANTS=dc_emulated \
+    CHECK_ON_CPU=1 GUNGHO_SIZES="" GUNGHO_VARIANTS="dc dc_managed" \
         run_gpu_tests.sh gungho
 
-I tried this at afbab90. It builds, gets through the whole set-up, and crashes
-in the first time step, in `ffsl_flux_z_ppm_code`, on an index out of range.
-That is what a missing copy looks like, and none of the three files has been
-changed yet. When it passes, run `GUNGHO_VARIANTS="dc dc_managed"` on the GPU.
+A pointer passed to a `target, contiguous` dummy argument is copied by
+nvfortran, which makes `c_loc` wrong (fixed in `device_array`, 8fc2639).
 
-Two things to watch:
-
-- `dc_managed` cannot show a missing copy, so it passing says nothing here.
-- A pointer passed to a `target, contiguous` dummy argument is copied by
-  nvfortran, which makes `c_loc` wrong (fixed in `device_array`, 8fc2639).
+Then profile one C96 step (`nsys profile --stats=true`). Managed memory was the
+suspect for the slow runs: `simple_diffusion` on C192 takes 155 ms with it and
+10.5 ms without. But nobody has profiled GungHo, so the kernels may be slow too.
 
 ### 2. Kernels that stay on the CPU
 
-109 of 316 kernels do. Most of them only run during set-up, so moving them saves
-little time per step. Of the 51 kernels that the baroclinic wave runs in each
-step, one is left: `dg_convert_hdiv_native_code`, which needs `to_stretch`. So
-start with that one, and not with `to_rotate`. The first reason that the build
-gives for each:
+None of the 59 runs in a time step of the baroclinic wave. Most of them only run
+during set-up. Other configurations use some in each step. The reasons:
 
 | kernels | reason |
 |---|---|
-| 32 | `get_to_rotate` reads `to_rotate` in `sci_chi_transform_mod` |
-| 20 | `chi2xyz` or `chi2llr` reads `chi2xyz_rot_mat` in the same module |
-| 2 | `get_to_stretch` reads `to_stretch` in the same module |
-| 13 | reads `finite_element_config_mod` |
-| 8 | `matmul` with a matrix that PSyclone does not know to be an array |
-| 5 | vertical semi-Lagrangian kernels that log a warning (`alert_unit`) |
-| 29 | others, up to three each: more configuration modules, routines whose source is not found, saved variables |
+| 22 | `matmul` or `dot_product` of an expression, for example of another `matmul` or a `transpose` |
+| 16 | log a message, or call a routine that does (`alert_unit`) |
+| 5 | allocate arrays |
+| 16 | others, up to three each |
 
-Other configurations will use more of these in each step. The variables of
-`sci_chi_transform_mod` are set once, at the start. `kernel_callees.py` could
-turn such variables into arguments of its copies, with the PSy-layer passing
-their values. That covers 54 kernels at once. `!$acc declare` in the module is
-less work, but only helps nvfortran. Neither has been tried.
+The first group needs its operands copied to local arrays, as
+`_simplify_operands` in `gpu_offload.py` does for the simplest cases.
 
 ### 3. Work arrays that kernels pass on
 
@@ -158,6 +156,9 @@ of Meteorology first what they are porting (through Jorge).
   that method with another build of YAXT. Not reported.
 - Two nvfortran bugs have small reproducers here. They are issues 487 and 488 in
   `JorgeG94/roundabout`, and have not been sent to NVIDIA.
+- PSyclone 3.3 passes the depth of a stencil and of a halo loop in the wrong
+  order if a kernel has both. `_correct_depths` in `gpu_offload.py` corrects it.
+  Not reported.
 - `simple_diffusion`'s own example gives NaN. The test changes its coordinate
   settings to those of the rose-stem test.
 - A change to a file in `infrastructure/build/psyclone` does not rebuild the
