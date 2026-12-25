@@ -135,16 +135,16 @@ are compared with a CPU run on the same number of ranks, if there is one.
 For a fair comparison, include in `CPU_RANKS` a number of ranks that fills the
 node's CPUs. It must be 1, 2, 3 or a multiple of 6.
 
-Milliseconds per step at 6b7e2fe, with 70 levels, V100s, nvfortran 26.9 and one
-rank per CPU core. All GPU runs agree with the CPU to 2.3e-14. The work arrays
-of kernels have been stored in another order since (see "Work arrays of
-kernels").
+Milliseconds per step with 70 levels, V100s, nvfortran 26.9 and one rank per CPU
+core. All GPU runs agree with the CPU to 2.3e-14. The first two GPU columns are
+from afbab90 and 6b7e2fe, which store work arrays in a different order (see
+"Work arrays of kernels"). The others are from 6b7e2fe.
 
-| mesh | CPU, 1 rank | CPU, 18 ranks | `dc`, 1 GPU | `dc`, 2 GPUs | `dc_managed`, 1 GPU |
-|---|---|---|---|---|---|
-| C24 | 1.73 | 0.24 | 0.54 | 0.51 | 3.67 |
-| C96 | 38.4 | 7.28 | 3.35 | 1.46 | 40.3 |
-| C192 | 278 | 29.6 | 13.3 | 6.99 | 155 |
+| mesh | CPU, 1 rank | CPU, 18 ranks | `dc`, 1 GPU | `dc`, old order | `dc`, 2 GPUs, old order | `dc_managed`, 1 GPU |
+|---|---|---|---|---|---|---|
+| C24 | 1.73 | 0.24 | | 0.54 | 0.51 | 3.67 |
+| C96 | 38.4 | 7.28 | 2.96 | 3.35 | 1.46 | 40.3 |
+| C192 | 278 | 29.6 | 10.5 | 13.3 | 6.99 | 155 |
 
 With 70 levels on one GPU, LFRic's arrays need about 1.5 GB of GPU memory for
 C96, 6 GB for C192 and 24 GB for C384 (55,296, 221,184 and 884,736 columns). One
@@ -177,8 +177,9 @@ On 2 to 5 ranks the test sets `panel_edge_treatment` to `none`. With the
 of the changes for GPUs. 1 and 6 ranks are fine. Do not compare times of such a
 run with those of others.
 
-The build fetches a description of settings from the public JULES repository on
-GitHub, so it needs internet access.
+The build needs PyYAML as well as the tools listed for `model`. It fetches a
+description of settings from the public JULES repository
+on GitHub, so it needs internet access.
 
 The script then prints how many loops one time step launches on the GPU. Then
 it builds GungHo with full optimisation (`PROFILE=production`) and times it on
@@ -187,10 +188,20 @@ step gets shorter as the mesh gets finer. The first three steps are left out of
 the times.
 
 GungHo runs with managed memory (`dc_managed`). `dc` does not work for it yet,
-because code of lfric_apps outside the PSy-layer does not copy its fields. About
-a third of its kernels, and all sums over fields, still run on the CPU, so
-memory moves between the CPU and the GPU in every time step. The build logs
-(`model-gungho-*.log`) list these kernels ("CPU kernel").
+because hand-written loops in lfric_apps do not copy their fields. About a third
+of its kernels stay on the CPU, most of which only run at the start; the build
+logs (`model-gungho-*.log`) list them ("CPU kernel").
+
+At afbab90 on V100s with nvfortran 26.9, the C16 answers agree with the CPU to
+1.8e-11 (one rank) and 6.8e-11 (two ranks), and a time step launches 3197 loops
+on the GPU. Milliseconds per step, 30 levels:
+
+| mesh | CPU, 6 ranks | CPU, 18 ranks | `dc_managed`, 1 GPU | `dc_managed`, 2 GPUs (not comparable) |
+|---|---|---|---|---|
+| C48 | 1104 | 526 | 1744 | 1019 |
+| C96 | 4353 | 2278 | 6804 | 2683 |
+
+`HANDOVER.md` says what to do about this.
 
 XIOS is not needed. With `NO_XIOS=1` the `lfric-xios` component is built with
 the modules in `components/lfric-xios/stand-in` in place of the library. Such a
@@ -221,8 +232,8 @@ Limits at present:
 - `acc` and `omp` still use managed memory.
 - Fields that are read or written outside the PSy-layer need a call before or
   after. This is done for lfric_core and not yet for lfric_apps.
-- Sums over a field (inner products, for example) are done on the CPU, which
-  copies the field back.
+- With `acc` and `omp`, sums over a field (inner products, for example) are done
+  on the CPU. With `do concurrent` they run on the GPU.
 - `acc` and `omp` do not move work arrays (see below).
 - A kernel stays on the CPU, where it uses OpenMP threads, if it or a routine
   that it calls uses variables of a module, or if PSyclone cannot analyse it.
@@ -275,10 +286,10 @@ limit is 512 MB for each rank; set `LFRIC_GPU_WORK_MB` to change it.
 
 Within that memory, the values of all columns at one level are next to each
 other. GPU threads that work on neighbouring columns can then fetch them
-together. Before, each column had its part in one piece, and `simple_diffusion`
-took 3.3 ms per step on C96 and 13.3 ms on C192 (one V100, 70 levels), against
-2.7 and 9.5 ms with a kernel that needs no array. The new order has not been
-timed yet. An array that a kernel passes on to another routine still has each
+together. When each column had its part in one piece, `simple_diffusion` took
+3.27 ms per step on C96 and 13.3 ms on C192 (one V100, 70 levels). Now it takes
+2.96 and 10.5 ms, against 2.7 and 9.5 ms with a kernel that needs no array.
+An array that a kernel passes on to another routine still has each
 column in one piece; the build log says "keeps its levels together". To compare,
 build with `LFRIC_GPU_WORK_LAYOUT=levels`, which does this for all arrays.
 
