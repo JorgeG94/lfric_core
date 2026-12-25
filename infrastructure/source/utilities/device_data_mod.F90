@@ -50,6 +50,15 @@ module device_data_mod
   public :: device_min_max
   public :: device_halo_through_host, device_data_report
 
+  !> Whether PSyclone was told to write loops for a GPU when this was built,
+  !> with any kind of directives and memory. An algorithm can use it to choose
+  !> between two versions of the same work.
+#ifdef LFRIC_GPU_LOOPS
+  logical, parameter, public :: loops_on_gpu = .true.
+#else
+  logical, parameter, public :: loops_on_gpu = .false.
+#endif
+
   !> Where an array is on the CPU, and its size in bytes.
   type :: device_array_type
     private

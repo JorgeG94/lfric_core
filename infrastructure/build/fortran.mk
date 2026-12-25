@@ -46,6 +46,11 @@ endif
 
 include $(LFRIC_BUILD)/fortran/$(FORTRAN_COMPILER).mk
 
+# Tells the source that PSyclone writes loops for a GPU. See device_data_mod.
+ifneq ($(filter acc% omp% dc%, $(LFRIC_OFFLOAD_DIRECTIVES)),)
+  FPP_VERSION_MACROS += -DLFRIC_GPU_LOOPS
+endif
+
 # Preprocessor-specific settings are picked up from fpp/<name>.mk, where
 # <name> is the preprocessor command stripped of any path. FPP should name
 # only the program; its options belong in that file, which must exist. Such a
